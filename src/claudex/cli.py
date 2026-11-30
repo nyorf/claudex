@@ -33,8 +33,9 @@ from claudex.infrastructure.gateway_settings import (
 )
 from claudex.infrastructure.terminal import launch_native, launch_terminal
 from claudex.infrastructure.update import UpdateError, update_installation
-from claudex.main import DEFAULT_PORT, LaunchError, serve_gateway
+from claudex.main import DEFAULT_PORT, LaunchError, run_claude, serve_gateway, trace_capture
 from claudex.observability.logging import configure_logging
+from claudex.observability.openai_trace import TraceSetupError, TraceSink
 from claudex.services.accounts import AccountManager
 
 _USAGE = "https://chatgpt.com/settings/usage"
@@ -116,6 +117,12 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "-f", "--foreground", action="store_true", help="Keep the proxy in this terminal"
     )
+    serve.add_argument(
+        "--trace-openai",
+        type=Path,
+        metavar="DIRECTORY",
+        help="Record OpenAI request diagnostics in a new directory for this proxy launch",
+    )
     stop = commands.add_parser("stop", help="Stop the running proxy")
     _saved_port_option(stop, default=None)
     commands.add_parser("update", help="Update a bundle installed by the Claudex installer")
@@ -141,6 +148,13 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     _launch_options(parser, prefix=prefix)
     _saved_port_option(parser, prefix=prefix, default=None)
     parser.add_argument(f"--{prefix}saved", dest="saved", action="store_true")
+    if not legacy:
+        parser.add_argument(
+            "--proxy-trace-openai",
+            type=Path,
+            metavar="DIRECTORY",
+            help="Record OpenAI request diagnostics in a new directory for this CLI session",
+        )
     parser.add_argument("--proxy-help", action="help", help="Show Claudex proxy options")
     args, forwarded = parser.parse_known_args(argv[1:])
     args.command = "cli"
@@ -285,7 +299,10 @@ def _acquire_proxy(args: argparse.Namespace, settings: Settings) -> GatewaySnaps
     if args.saved and _overrides(args):
         raise LaunchError("Use --saved without profile, model, effort, or map overrides.")
     status = gateway_status(state, port)
+    trace_directory = getattr(args, "trace_openai", None)
     if status != "stopped":
+        if trace_directory is not None:
+            raise LaunchError(f"Stop the proxy with claudex stop --port {port} before tracing.")
         snapshot = ensure_gateway(state, port, None)
         if snapshot.launch is None:
             raise GatewaySettingsError("Restart this proxy with claudex serve to save its options.")
@@ -311,10 +328,14 @@ def _acquire_proxy(args: argparse.Namespace, settings: Settings) -> GatewaySnaps
         ):
             if value is not None:
                 command.extend((flag, str(value)))
+    if trace_directory is not None:
+        command.extend(("--trace-openai", str(trace_directory)))
     snapshot = ensure_gateway(state, port, tuple(command), expected_token=expected)
     if snapshot.launch is None or snapshot.launch.profile != profile:
         raise GatewaySettingsError("A proxy for a different profile started on this port.")
     _check_live_options(args, snapshot.launch)
+    if trace_directory is not None and not (trace_directory / "openai.jsonl").is_file():
+        raise LaunchError("The proxy started without the requested OpenAI trace. Check its status.")
     return snapshot
 
 
@@ -391,11 +412,17 @@ async def _models_or_gateway(
         restart=GatewayLaunch(
             profile, launch.model, requested_effort, map_path.absolute(), args.model_map is not None
         ),
+        trace_directory=args.trace_openai,
     )
 
 
 async def _serve_saved(
-    settings: Settings, port: int, accounts: AccountManager, client: httpx2.AsyncClient
+    settings: Settings,
+    port: int,
+    accounts: AccountManager,
+    client: httpx2.AsyncClient,
+    *,
+    trace_directory: Path | None = None,
 ) -> int:
     snapshot = await asyncio.to_thread(GatewaySettingsStore(settings.state_dir).snapshot, port)
     recipe = snapshot.launch
@@ -418,6 +445,7 @@ async def _serve_saved(
         state_dir=settings.state_dir,
         binding=provider.registration_id,
         expected_binding=snapshot.binding,
+        trace_directory=trace_directory,
     )
 
 
@@ -469,7 +497,9 @@ async def _dispatch(args: argparse.Namespace, settings: Settings) -> int:
         if args.command == "serve" and args.saved:
             if _overrides(args):
                 raise LaunchError("Use --saved without profile, model, effort, or map overrides.")
-            return await _serve_saved(settings, args.port, accounts, client)
+            return await _serve_saved(
+                settings, args.port, accounts, client, trace_directory=args.trace_openai
+            )
         if args.command in {"models", "serve"}:
             return await _models_or_gateway(args, settings, accounts, client)
         if args.command in {None, "status"}:
@@ -553,7 +583,41 @@ def _open_cli(args: argparse.Namespace, settings: Settings) -> int:
     return launch_terminal(settings.claude_bin, snapshot, args.claude_args)
 
 
+async def _run_traced_cli(args: argparse.Namespace, settings: Settings, trace: TraceSink) -> int:
+    async with _client() as client:
+        accounts = AccountManager(settings.state_dir, client=client)
+        profile = await _profile(accounts, args.profile)
+        provider = accounts.provider(profile)
+        model_map = load_model_map(
+            args.model_map or settings.config_dir / "models.yaml",
+            required=args.model_map is not None,
+        )
+        launch = plan_launch(
+            model_map, args.model, await _catalog(provider, client), profile=profile
+        )
+        return await run_claude(
+            client,
+            provider,
+            settings.claude_bin,
+            launch,
+            args.effort,
+            args.claude_args,
+            openai_trace=trace,
+        )
+
+
+def _open_traced_cli(args: argparse.Namespace, settings: Settings) -> int:
+    if args.saved or args.port is not None:
+        raise LaunchError("Use --proxy-trace-openai without --proxy-saved or --proxy-port.")
+    directory = args.proxy_trace_openai.expanduser().absolute()
+    with trace_capture(directory) as trace:
+        print(f"OpenAI trace  {directory / 'openai.jsonl'}", file=sys.stderr)
+        return asyncio.run(_run_traced_cli(args, settings, trace))
+
+
 def _serve(args: argparse.Namespace, settings: Settings) -> int:
+    if args.trace_openai is not None:
+        args.trace_openai = args.trace_openai.expanduser().absolute()
     if args.foreground and gateway_status(settings.state_dir, args.port) == "stopped":
         if args.saved and _overrides(args):
             raise LaunchError("Use --saved without profile, model, effort, or map overrides.")
@@ -569,6 +633,8 @@ def _serve(args: argparse.Namespace, settings: Settings) -> int:
     snapshot = _acquire_proxy(args, settings)
     label = f" with profile {snapshot.launch.profile}" if snapshot.launch else ""
     print(f"Proxy running at http://127.0.0.1:{args.port}{label}.")
+    if args.trace_openai is not None:
+        print(f"OpenAI trace  {args.trace_openai / 'openai.jsonl'}")
     return 0
 
 
@@ -679,6 +745,8 @@ def _execute(args: argparse.Namespace, settings: Settings) -> int:
         ["-v"],
     ):
         return launch_native(settings.claude_bin, args.claude_args)
+    if args.command == "cli" and getattr(args, "proxy_trace_openai", None) is not None:
+        return _open_traced_cli(args, settings)
     if args.command == "models" and args.example:
         print(default_models_yaml(), end="")
         return 0
@@ -723,6 +791,7 @@ def main() -> int:
         GatewaySettingsError,
         LaunchError,
         ModelConfigError,
+        TraceSetupError,
         UpdateError,
     ) as exc:
         print(f"Claudex error. {exc}", file=sys.stderr)

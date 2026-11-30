@@ -131,6 +131,7 @@ class Launch:
     context_source: str
     aliases: dict[str, str] = field(default_factory=dict)
     families: dict[str, str] = field(default_factory=dict)
+    auto_mode_model: str | None = None
 
     @property
     def desktop_families(self) -> dict[str, str]:
@@ -285,6 +286,8 @@ class Launch:
             env[f"ANTHROPIC_DEFAULT_{family.upper()}_MODEL"] = (
                 alias if alias in self.routes else self.model
             )
+        if self.auto_mode_model is not None:
+            env["CLAUDE_CODE_AUTO_MODE_MODEL"] = self.auto_mode_model
         return env
 
     def environment(self, environ: dict[str, str], base_url: str, token: str) -> dict[str, str]:
@@ -344,6 +347,18 @@ def plan_launch(
             f"The selected ChatGPT profile does not list {route.model}. "
             "Run claudex models --available to check available models."
         )
+    if model_map.auto_mode_model is not None:
+        checker = model_map.routes[model_map.auto_mode_model]
+        if checker.model not in catalog:
+            raise ModelConfigError(
+                f"The selected ChatGPT profile does not list the Auto mode model {checker.model}. "
+                "Choose an available auto_mode_model or set it to null in a custom model map."
+            )
+        if "medium" not in checker.efforts:
+            raise ModelConfigError(
+                f"The Auto mode route {model_map.auto_mode_model} has no medium effort mapping. "
+                "Add a medium mapping or choose another Auto mode route."
+            )
     contexts = {
         alias: _context(
             alias,
@@ -371,4 +386,4 @@ def plan_launch(
         if target in routes and model_family(alias) not in missing_families
     }
     families = {family: target for family, target in model_map.families.items() if target in routes}
-    return Launch(selected, routes, window, source, aliases, families)
+    return Launch(selected, routes, window, source, aliases, families, model_map.auto_mode_model)

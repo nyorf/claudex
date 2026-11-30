@@ -1,4 +1,5 @@
 default: claudex-opus
+auto_mode_model: claudex-haiku
 routes:
   claudex-opus:
     label: GPT-6.2 Sol

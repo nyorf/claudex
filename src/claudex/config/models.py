@@ -52,6 +52,7 @@ class _Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     default: _RouteName
+    auto_mode_model: _RouteName | None = None
     routes: dict[_RouteName, _Route] = Field(min_length=1)
 
 
@@ -61,6 +62,7 @@ class ModelMap:
     routes: dict[str, ModelRoute]
     aliases: dict[str, str]
     context_window_overrides: dict[str, dict[str, int]] = field(default_factory=dict)
+    auto_mode_model: str | None = None
 
     @property
     def families(self) -> dict[str, str]:
@@ -106,6 +108,8 @@ def load_model_map(path: Path, *, required: bool = False) -> ModelMap:
 
     if config.default not in config.routes:
         raise ModelConfigError("The default model must name a route.")
+    if config.auto_mode_model is not None and config.auto_mode_model not in config.routes:
+        raise ModelConfigError("The Auto mode model must name a route in the model map.")
     aliases: dict[str, str] = {}
     routes: dict[str, ModelRoute] = {}
     for name, route in config.routes.items():
@@ -131,4 +135,4 @@ def load_model_map(path: Path, *, required: bool = False) -> ModelMap:
         for name, route in config.routes.items()
         if route.context_window_overrides
     }
-    return ModelMap(config.default, routes, aliases, overrides)
+    return ModelMap(config.default, routes, aliases, overrides, config.auto_mode_model)

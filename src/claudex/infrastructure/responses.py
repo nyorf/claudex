@@ -5,14 +5,16 @@ from contextlib import asynccontextmanager
 import anyio
 import httpx2
 
-from claudex.domain.accounts import TokenProvider
+from claudex.domain.accounts import AccountError, TokenProvider
 from claudex.domain.gateway import (
+    GatewayError,
     InvalidMessagesRequestError,
     UpstreamProtocolError,
     UpstreamRejectedError,
     UpstreamUnavailableError,
 )
 from claudex.domain.translation import Payload
+from claudex.infrastructure.response_trace import ResponseTrace
 
 _RESPONSES_URL = "https://api.openai.com/v1/responses"
 _MAX_ERROR_BYTES = 64 * 1024
@@ -26,21 +28,36 @@ class ResponsesClient:
 
     @asynccontextmanager
     async def events(
-        self, payload: Payload, *, session_id: str | None = None
+        self,
+        payload: Payload,
+        *,
+        session_id: str | None = None,
+        trace: ResponseTrace | None = None,
     ) -> AsyncIterator[AsyncIterator[Payload]]:
         token = await self._token_provider.access_token()
-        async with self._stream(payload, token, session_id) as response:
+        async with self._stream(payload, token, session_id, trace) as response:
             if response.status_code != 401:
-                yield await _stream_events(response)
+                events = await _stream_events(response)
+                yield _traced_events(events, trace) if trace else events
                 return
         # only a pre-stream credential failure is safe to retry
-        token = await self._token_provider.access_token(refresh_if=token)
-        async with self._stream(payload, token, session_id) as response:
-            yield await _stream_events(response)
+        if trace:
+            trace.refresh("started")
+        try:
+            token = await self._token_provider.access_token(refresh_if=token)
+        except AccountError:
+            if trace:
+                trace.refresh("failed")
+            raise
+        if trace:
+            trace.refresh("completed")
+        async with self._stream(payload, token, session_id, trace) as response:
+            events = await _stream_events(response)
+            yield _traced_events(events, trace) if trace else events
 
     @asynccontextmanager
     async def _stream(
-        self, payload: Payload, token: str, session_id: str | None
+        self, payload: Payload, token: str, session_id: str | None, trace: ResponseTrace | None
     ) -> AsyncIterator[httpx2.Response]:
         try:
             headers = {
@@ -60,15 +77,54 @@ class ResponsesClient:
             raise InvalidMessagesRequestError(
                 "The request contains values invalid in JSON."
             ) from None
+        if trace:
+            trace.attempt_started(payload, request.content, session_id is not None)
         try:
-            response = await self._client.send(request, stream=True, follow_redirects=False)
-        except httpx2.HTTPError:
-            raise UpstreamUnavailableError("Could not reach the OpenAI Responses API.") from None
-        try:
-            yield response
+            try:
+                response = await self._client.send(request, stream=True, follow_redirects=False)
+            except httpx2.HTTPError:
+                if trace:
+                    trace.outcome("transport_error")
+                raise UpstreamUnavailableError(
+                    "Could not reach the OpenAI Responses API."
+                ) from None
+            if trace:
+                trace.headers(response.status_code, response.headers)
+            try:
+                yield response
+            except GatewayError as exc:
+                if trace:
+                    _trace_error(trace, exc)
+                raise
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await response.aclose()
         finally:
-            with anyio.CancelScope(shield=True):
-                await response.aclose()
+            if trace:
+                trace.outcome("cancelled")
+                trace.attempt_finished()
+
+
+async def _traced_events(
+    events: AsyncIterator[Payload], trace: ResponseTrace
+) -> AsyncIterator[Payload]:
+    try:
+        async for event in events:
+            trace.event(event)
+            yield event
+    except GatewayError as exc:
+        _trace_error(trace, exc)
+        raise
+    trace.outcome("ended_without_terminal")
+
+
+def _trace_error(trace: ResponseTrace, error: GatewayError) -> None:
+    if isinstance(error, UpstreamRejectedError):
+        trace.outcome("http_rejected", error.code)
+    elif isinstance(error, UpstreamProtocolError):
+        trace.outcome("protocol_error")
+    else:
+        trace.outcome("transport_error")
 
 
 async def _stream_events(response: httpx2.Response) -> AsyncIterator[Payload]:

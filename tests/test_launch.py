@@ -144,7 +144,10 @@ routes:
 
 def test_invalid_alias_or_effort_fails_before_launch(tmp_path: Path) -> None:
     model_map = load_model_map(tmp_path / "models.yaml")
-    catalog = {"gpt-6.2-sol": CatalogModel("gpt-6.2-sol", None)}
+    catalog = {
+        "gpt-6.2-sol": CatalogModel("gpt-6.2-sol", None),
+        "gpt-6-luna": CatalogModel("gpt-6-luna", None),
+    }
     with pytest.raises(ModelConfigError, match="Unknown model"):
         plan_launch(model_map, "missing", catalog)
     launch = plan_launch(model_map, "opus", catalog)
@@ -315,6 +318,86 @@ def test_yaml_duplicate_keys_fail(tmp_path: Path) -> None:
         load_model_map(path)
 
 
+def test_auto_mode_model_uses_the_bundled_luna_route(tmp_path: Path) -> None:
+    model_map = load_model_map(tmp_path / "models.yaml")
+    assert model_map.auto_mode_model == "claudex-haiku"
+    launch = plan_launch(
+        model_map,
+        "opus",
+        {
+            "gpt-6.2-sol": CatalogModel("gpt-6.2-sol", 872_000),
+            "gpt-6-luna": CatalogModel("gpt-6-luna", 872_000),
+        },
+    )
+
+    assert launch.auto_mode_model == "claudex-haiku"
+    assert (
+        launch.environment({}, "http://127.0.0.1:8765", "local-token")[
+            "CLAUDE_CODE_AUTO_MODE_MODEL"
+        ]
+        == "claudex-haiku"
+    )
+    settings = launch.persistent_settings("http://127.0.0.1:8765", "local-token", None, environ={})
+    assert settings["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"] == "claudex-haiku"
+
+
+def test_auto_mode_model_is_optional_in_custom_maps(tmp_path: Path) -> None:
+    path = tmp_path / "models.yaml"
+    source = """
+default: claudex-opus
+routes:
+  claudex-opus:
+    {label: Opus, model: gpt-sol, context_window: 200000, efforts: {high: high}}
+"""
+    for extra in ("", "auto_mode_model: null\n"):
+        path.write_text(extra + source)
+        model_map = load_model_map(path)
+        launch = plan_launch(model_map, None, {"gpt-sol": CatalogModel("gpt-sol", 200_000)})
+        assert model_map.auto_mode_model is None
+        assert launch.auto_mode_model is None
+        assert (
+            "CLAUDE_CODE_AUTO_MODE_MODEL"
+            not in launch.settings("http://127.0.0.1:8765", "local-token")["env"]
+        )
+
+
+def test_auto_mode_model_requires_a_known_route(tmp_path: Path) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        """
+default: claudex-opus
+auto_mode_model: claudex-unknown
+routes:
+  claudex-opus:
+    {label: Opus, model: gpt-sol, context_window: 200000, efforts: {high: high}}
+"""
+    )
+    with pytest.raises(ModelConfigError, match="Auto mode model must name a route"):
+        load_model_map(path)
+
+
+def test_auto_mode_model_requires_availability_in_the_account_catalog(tmp_path: Path) -> None:
+    model_map = load_model_map(tmp_path / "models.yaml")
+    catalog = {"gpt-6.2-sol": CatalogModel("gpt-6.2-sol", 872_000)}
+    with pytest.raises(ModelConfigError, match="does not list the Auto mode model gpt-6-luna"):
+        plan_launch(model_map, None, catalog)
+
+
+def test_auto_mode_model_requires_medium_effort(tmp_path: Path) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        """
+default: claudex-opus
+auto_mode_model: claudex-opus
+routes:
+  claudex-opus:
+    {label: Opus, model: gpt-sol, context_window: 200000, efforts: {high: high}}
+"""
+    )
+    with pytest.raises(ModelConfigError, match="claudex-opus has no medium effort mapping"):
+        plan_launch(load_model_map(path), None, {"gpt-sol": CatalogModel("gpt-sol", 200_000)})
+
+
 def test_route_id_cannot_embed_a_recognized_claude_model(tmp_path: Path) -> None:
     path = tmp_path / "models.yaml"
     path.write_text(
@@ -331,7 +414,10 @@ def test_default_effort_is_passed_to_claude(tmp_path: Path) -> None:
     launch = plan_launch(
         load_model_map(tmp_path / "models.yaml"),
         "opus",
-        {"gpt-6.2-sol": CatalogModel("gpt-6.2-sol", None)},
+        {
+            "gpt-6.2-sol": CatalogModel("gpt-6.2-sol", None),
+            "gpt-6-luna": CatalogModel("gpt-6-luna", None),
+        },
     )
     assert launch.arguments(tmp_path / "settings.json", None, [])[-2:] == ["--effort", "medium"]
 
@@ -362,6 +448,7 @@ def test_launch_uses_each_models_supported_window(tmp_path: Path) -> None:
         "gpt-6.2-sol": CatalogModel("gpt-6.2-sol", 500_000, 1_000_000),
         "gpt-6.2-astra": CatalogModel("gpt-6.2-astra", 272_000, 500_000),
         "gpt-6.1-terra": CatalogModel("gpt-6.1-terra", None),
+        "gpt-6-luna": CatalogModel("gpt-6-luna", 272_000),
     }
     launch = plan_launch(model_map, "opus", catalog, profile="work")
     settings = launch.settings("http://127.0.0.1:8765", "synthetic")
@@ -370,10 +457,16 @@ def test_launch_uses_each_models_supported_window(tmp_path: Path) -> None:
         "claudex-opus": 872_000,
         "claudex-fable": 272_000,
         "claudex-sonnet": 500_000,
+        "claudex-haiku": 272_000,
     }
     assert {
         name: settings["modelSettings"][name]["autoCompactWindow"] for name in launch.routes
-    } == {"claudex-opus": 872_000, "claudex-fable": 272_000, "claudex-sonnet": 500_000}
+    } == {
+        "claudex-opus": 872_000,
+        "claudex-fable": 272_000,
+        "claudex-sonnet": 500_000,
+        "claudex-haiku": 272_000,
+    }
     assert settings["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"] == 872_000
     assert settings["modelSettings"]["claude-fable-5-2"]["autoCompactWindow"] == 272_000
     assert settings["modelSettings"]["claude-sonnet-5-5"]["autoCompactWindow"] == 500_000
@@ -396,7 +489,10 @@ def test_launch_selects_context_from_catalog_evidence(
     tmp_path: Path, default: int | None, maximum: int | None, expected: int, source: str
 ) -> None:
     model_map = load_model_map(tmp_path / "models.yaml")
-    catalog = {"gpt-6.2-sol": CatalogModel("gpt-6.2-sol", default, maximum)}
+    catalog = {
+        "gpt-6.2-sol": CatalogModel("gpt-6.2-sol", default, maximum),
+        "gpt-6-luna": CatalogModel("gpt-6-luna", None),
+    }
     launch = plan_launch(model_map, None, catalog, profile="personal")
 
     assert launch.context_window == expected

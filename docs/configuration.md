@@ -32,7 +32,9 @@ Select `--model gpt-6.2-sol` to use the GPT name or `--model opus` to use the bu
 Opus alias. Both select the same GPT model with the bundled map.
 
 Run `claudex models --example` to print the bundled map. The `default` field names the route
-used when you omit `--model`. Configure each route under `routes` with these fields.
+used when you omit `--model`. The optional [`auto_mode_model`](#auto-mode-checker) field names
+the route for Auto mode's built-in safety checks. Configure each route under `routes` with
+these fields.
 
 | Field | Meaning |
 | --- | --- |
@@ -148,10 +150,83 @@ The settings use `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`. Keep these pri
 out of project settings and version control. See the
 [Claude Code gateway settings](https://code.claude.com/docs/en/llm-gateway-connect).
 
-Claudex configures the CLI to send separate Auto mode classifier requests through the gateway.
-The usual classifier model is the configured Sonnet route. Claude Code can fall back to the
-session model. These checks use your ChatGPT plan. If you update an existing installation,
-restart the proxy and rerun `claudex configure` with Claude Code closed to refresh its settings.
+## Auto mode checker
+
+The bundled model map uses GPT-6 Luna for the built-in checks that review tool actions in
+Auto mode. Set `auto_mode_model` next to `default` to select an existing route ID for these checks.
+
+```yaml
+default: claudex-opus
+auto_mode_model: claudex-haiku
+```
+
+Changing the conversation model keeps the same checker. Safety checks use your ChatGPT plan,
+and checker models can make different permission decisions. A custom map that omits
+`auto_mode_model` or sets it to `null` leaves checker selection to Claude Code.
+If the selected ChatGPT account doesn't offer the checker model, run
+`claudex models --available` and choose a route it supports. The checker route needs a
+`medium` effort mapping.
+
+After editing a saved map, restart the proxy. For plain `claude`, close Claude Code and rerun
+`claudex configure`. For Desktop, quit the app and run `claudex desktop` to apply the new checker
+to its gateway profile. Desktop adds a picker entry when the route's existing Claude ID is
+unavailable as a checker override. See the [CLI checker configuration](https://code.claude.com/docs/en/permission-modes#choose-the-classifier-model)
+and [Desktop checker configuration](https://claude.com/docs/third-party/claude-desktop/code#choose-the-auto-mode-classifier-model).
+
+## Trace OpenAI requests
+
+Use `--proxy-trace-openai` to record how Claudex handles OpenAI inference requests during a
+Claude Code CLI session. The launcher starts a temporary local gateway with your saved
+ChatGPT profile. Run it from your project directory and choose a new trace directory under
+an existing writable parent directory.
+
+```sh
+claudex cli --proxy-trace-openai "$HOME/claudex-trace-01" --proxy-profile personal
+```
+
+Claudex prints the path to `openai.jsonl`. The trace records the resolved route, request shape,
+history and tool counts, context window, and local rejections. For each upstream attempt, it
+records the GPT model and effort, serialized body size, response timing and outcome, and
+OpenAI's token usage. Claudex records request-class and compaction hints when Claude Code
+sends recognized values. Claudex infers a possible Auto check from the request's shape.
+Unavailable counts appear as `null`. Reasoning tokens are included in the output total.
+
+The trace also records keyed fingerprints of the serialized request prefix, leading developer
+message, and tool definitions. The body checkpoints cover fixed byte prefixes up to 4 MiB.
+Compare equal-length checkpoints within one capture to see whether those bytes match.
+OpenAI reports the actual cache result. The fingerprints use a fresh key for each launch.
+Prompts, tool results, credentials, and the key stay out of the trace.
+
+Each request also records tool-result sizes in `tool_result_sizes` events linked by
+`request_id`. Each entry in `results` includes the `tool_name`, `input_item_index`,
+`output_json_bytes`, `text_utf8_bytes`, `image_count`, and `estimated_text_tokens`.
+Claudex measures the translated output sent to OpenAI, including error text. The output size
+measures the UTF-8 bytes of the result value serialized as compact JSON. The text estimate
+divides the text byte count by 4 and rounds up. Image tokens are excluded. OpenAI's input and
+cache counts apply to the whole request.
+
+Tool results recur when Claude Code resends history. To rank tools across a session, count
+each `result_hmac` once within its `session_correlation`, then sum the estimates by
+`tool_name`. The keyed fingerprint identifies a result version within one capture. Changed
+output gets a different fingerprint. Requests without session correlation cannot be reliably
+deduplicated across turns. Credential retries reuse the request's size records.
+
+To compare compaction, keep one capture running through a few ordinary turns, compaction, and
+the following turns. Count the compaction request and the first turn after it in the comparison.
+Use message counts, request size, and cached and uncached input tokens to compare how much
+history each turn carries.
+
+The trace gateway stops when Claude Code exits. Use a separate capture directory for each launch.
+If Claudex cannot create it, check the parent directory's permissions or choose another path.
+Continue to use [ChatGPT Usage](https://chatgpt.com/settings/usage) to see your plan allowance.
+
+To trace a standalone gateway, stop it and start a new capture with the saved launch settings.
+This uses the saved profile, port, and model settings. The capture runs until the gateway stops.
+
+```sh
+claudex stop --port 8765
+claudex serve --saved --port 8765 --trace-openai "$HOME/claudex-trace-02"
+```
 
 ## Claude Desktop
 

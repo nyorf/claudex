@@ -140,6 +140,8 @@ The bundled [`models.yaml`](https://github.com/nyorf/claudex/blob/master/src/cla
 lists each GPT target, its aliases, its fallback context window, and the GPT reasoning effort
 for each Claude effort level. The `default` and `opus` aliases select GPT-6.2 Sol.
 The `fable` alias selects GPT-6.2 Astra. Both routes default to medium effort.
+The bundled map sets `auto_mode_model: claudex-haiku` so Auto mode's safety checks
+use GPT-6 Luna across conversation models.
 Run `claudex models --example` to print the map from your installed version. Save an edited
 copy to the model-map path, or save it in the current directory and launch with
 `claudex cli --proxy-map ./models.yaml`.
@@ -164,6 +166,8 @@ features require additional provider support.
 
 When you select Auto mode in Claude Code, it sends separate safety checks through Claudex.
 Those requests use your ChatGPT plan, and Claude Code still decides whether a tool can run.
+Different checker models can make different permission decisions. See
+[Auto mode checker](docs/configuration.md#auto-mode-checker) to choose a route.
 If a check returns no usable verdict, switch to Manual with Shift+Tab to review tool actions
 yourself. See [how Claude Code handles classifier requests](https://code.claude.com/docs/en/auto-mode-classifier-billing).
 

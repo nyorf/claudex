@@ -256,6 +256,100 @@ def test_cli_passes_native_options_and_consumes_only_proxy_options() -> None:
     assert args.profile == "personal" and args.model is None and args.effort is None
 
 
+def test_trace_launch_uses_saved_account_without_using_the_saved_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, _ = _isolated_paths(tmp_path, monkeypatch)
+    monkeypatch.setenv("CLAUDEX_CONFIG_DIR", str(tmp_path))
+    directory = tmp_path / "openai capture"
+    provider = object()
+
+    class Accounts:
+        def __init__(self, state_dir: Path, **_: Any) -> None:
+            assert state_dir == state
+
+        def provider(self, profile: str) -> object:
+            assert profile == "personal"
+            return provider
+
+    async def catalog(selected: object, _client: object) -> dict[str, cli.CatalogModel]:
+        assert selected is provider
+        return {
+            "gpt-6.2-sol": cli.CatalogModel("gpt-6.2-sol", 872_000),
+            "gpt-6-luna": cli.CatalogModel("gpt-6-luna", 872_000),
+        }
+
+    async def run(*args: Any, openai_trace: cli.TraceSink) -> int:
+        assert args[1] is provider and args[3].model == "claudex-opus"
+        assert args[3].auto_mode_model == "claudex-haiku"
+        assert args[4:] == ("high", ["-p", "example task"])
+        assert callable(openai_trace)
+        return 0
+
+    def saved_port(_: Path) -> int:
+        pytest.fail("The trace launch checked the saved gateway port.")
+
+    monkeypatch.setattr(cli, "AccountManager", Accounts)
+    monkeypatch.setattr(cli, "_catalog", catalog)
+    monkeypatch.setattr(cli, "run_claude", run)
+    monkeypatch.setattr(cli, "_active_port", saved_port)
+    assert (
+        _invoke(
+            monkeypatch,
+            "cli",
+            "--proxy-trace-openai",
+            str(directory),
+            "--proxy-profile",
+            "personal",
+            "--proxy-model",
+            "opus",
+            "--proxy-effort",
+            "high",
+            "-p",
+            "example task",
+        )
+        == 0
+    )
+    assert (directory / "openai.jsonl").is_file()
+
+
+def test_background_trace_forwards_the_directory_to_the_saved_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, _ = _isolated_paths(tmp_path, monkeypatch)
+    store = GatewaySettingsStore(state)
+    token = store.load(_PORT, "binding")
+    recipe = GatewayLaunch("personal", "claudex-opus", "high", tmp_path / "models.yaml", False)
+    published = {
+        "model": "claudex-opus",
+        "env": {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{_PORT}", "ANTHROPIC_AUTH_TOKEN": token},
+    }
+    store.publish(_PORT, "binding", token, published, recipe)
+    directory = tmp_path / "trace"
+
+    async def startup(*_: object) -> tuple[str, bool]:
+        return "personal", True
+
+    def ensure(
+        state_dir: Path, port: int, command: tuple[str, ...], *, expected_token: str
+    ) -> GatewaySnapshot:
+        assert state_dir == state and port == _PORT and expected_token == token
+        assert command[-3:] == ("--saved", "--trace-openai", str(directory))
+        directory.mkdir()
+        (directory / "openai.jsonl").touch()
+        return store.snapshot(_PORT)
+
+    monkeypatch.setattr(cli, "gateway_status", lambda *_: "stopped")
+    monkeypatch.setattr(cli, "_startup_options", startup)
+    monkeypatch.setattr(cli, "ensure_gateway", ensure)
+    assert (
+        _invoke(
+            monkeypatch, "serve", "--port", str(_PORT), "--saved", "--trace-openai", str(directory)
+        )
+        == 0
+    )
+
+
 def test_first_cli_launch_prompts_and_selects_a_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -3,8 +3,8 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Callable
-from contextlib import aclosing
+from collections.abc import Callable, Mapping
+from contextlib import aclosing, suppress
 from secrets import compare_digest
 from typing import Annotated
 from uuid import UUID
@@ -20,11 +20,13 @@ from starlette.types import Receive, Scope, Send
 from claudex.api.errors import ErrorResponse, gateway_error
 from claudex.api.wire import MessagesRequest, ModelInfo, ModelList
 from claudex.domain.accounts import AccountError, TokenProvider
-from claudex.domain.gateway import GatewayError, InvalidMessagesRequestError
-from claudex.domain.models import ModelRoute
+from claudex.domain.gateway import GatewayError, InvalidMessagesRequestError, UnknownModelError
+from claudex.domain.models import ModelRoute, resolve_route
 from claudex.domain.readiness import readiness_proof
 from claudex.domain.translation import InferenceRequest, Payload, prepare_request
+from claudex.infrastructure.response_trace import ResponseTrace
 from claudex.infrastructure.responses import ResponsesClient
+from claudex.observability.openai_trace import TraceSink, TraceValue
 from claudex.services.inference import TranslatedInference
 
 _MAX_BODY_BYTES = 32 * 1024 * 1024
@@ -94,8 +96,10 @@ def create_gateway(
     stop: Callable[[], None] | None = None,
     aliases: dict[str, str] | None = None,
     families: dict[str, str] | None = None,
+    openai_trace: TraceSink | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.openai_trace = openai_trace
     app.add_exception_handler(ValidationError, _validation_error)
     app.add_exception_handler(_BodyTooLargeError, _body_size_error)
     app.add_exception_handler(_UnauthorizedError, _auth_error)
@@ -106,6 +110,7 @@ def create_gateway(
     alias_snapshot = dict(aliases or {})
     family_snapshot = dict(families or {})
     expected_token = gateway_token.encode("utf-8")
+    fingerprint_key = secrets.token_bytes(32) if openai_trace is not None else None
     shutdown = _Shutdown(expected_token, stop)
     router.add_api_route("/control/challenge", shutdown.challenge, methods=["GET"])
     router.add_api_route("/control/stop", shutdown.shutdown, methods=["POST"])
@@ -152,55 +157,236 @@ def create_gateway(
         request: Request,
         body: Annotated[MessagesRequest, Depends(_messages_body)],
     ) -> Response:
+        translation_started = time.monotonic() if openai_trace is not None else None
         try:
             inference = prepare_request(
                 body.model_dump(exclude_none=True), route_snapshot, alias_snapshot, family_snapshot
             )
         except InvalidMessagesRequestError as exc:
-            return _error_json(gateway_error(exc))
+            error = gateway_error(exc)
+            _trace_translation_rejection(request, exc, error.status, body)
+            return _error_json(error)
+        translation_ms = (
+            int((time.monotonic() - translation_started) * 1000)
+            if translation_started is not None
+            else None
+        )
         session_ids = request.headers.getlist("x-claude-code-session-id")
         session_id = None
+        trace_session = None
         if len(session_ids) == 1 and _SESSION_ID.fullmatch(session_ids[0]):
             normalized = session_ids[0].lower().encode("ascii")
             raw = hmac.digest(expected_token, b"claudex-cache-session-v1:" + normalized, "sha256")
             session_id = str(UUID(bytes=raw[:16], version=4))
-        return _InferenceResponse(upstream, inference, session_id)
+            if openai_trace:
+                diagnostic = hmac.digest(
+                    expected_token, b"claudex-trace-session-v1:" + normalized, "sha256"
+                )
+                trace_session = str(UUID(bytes=diagnostic[:16], version=4))
+        trace = (
+            ResponseTrace(
+                openai_trace,
+                requested_tokens=body.max_tokens,
+                stream=body.stream,
+                session=trace_session,
+                client=_client_trace_fields(
+                    request, body, session_ids, route_snapshot, alias_snapshot, family_snapshot
+                )
+                | {
+                    "client_body_bytes": getattr(request.state, "received_body_bytes", None),
+                    "client_body_read_ms": getattr(request.state, "body_read_ms", None),
+                    "client_body_validation_ms": getattr(request.state, "body_validation_ms", None),
+                    "client_translation_ms": translation_ms,
+                },
+                fingerprint_key=fingerprint_key,
+            )
+            if openai_trace
+            else None
+        )
+        return _InferenceResponse(upstream, inference, session_id, trace)
 
     app.include_router(router)
     return app
 
 
 async def _messages_body(request: Request) -> MessagesRequest:
+    tracing = request.app.state.openai_trace is not None
+    started = time.monotonic() if tracing else None
     length = request.headers.get("content-length")
     if length is not None and length.isascii() and length.isdecimal():
         digits = length.lstrip("0") or "0"
+        if tracing:
+            request.state.declared_body_bytes = int(digits) if len(digits) <= 8 else None
         if len(digits) > 8 or int(digits) > _MAX_BODY_BYTES:
             raise _BodyTooLargeError
     data = bytearray()
     async for chunk in request.stream():
+        if tracing:
+            request.state.received_body_bytes = len(data) + len(chunk)
         if len(data) + len(chunk) > _MAX_BODY_BYTES:
             raise _BodyTooLargeError
         data.extend(chunk)
-    return MessagesRequest.model_validate_json(data)
+    if started is None:
+        return MessagesRequest.model_validate_json(data)
+    read_finished = time.monotonic()
+    request.state.received_body_bytes = len(data)
+    request.state.body_read_ms = int((read_finished - started) * 1000)
+    body = MessagesRequest.model_validate_json(data)
+    request.state.body_validation_ms = int((time.monotonic() - read_finished) * 1000)
+    return body
 
 
-async def _validation_error(_request: Request, _exc: Exception) -> JSONResponse:
+def _client_trace_fields(
+    request: Request,
+    body: MessagesRequest,
+    session_ids: list[str],
+    routes: Mapping[str, ModelRoute],
+    aliases: Mapping[str, str],
+    families: Mapping[str, str],
+) -> dict[str, TraceValue]:
+    if not session_ids:
+        session_status = "missing"
+    elif len(session_ids) != 1:
+        session_status = "multiple"
+    elif _SESSION_ID.fullmatch(session_ids[0]) is None:
+        session_status = "invalid"
+    else:
+        session_status = "valid"
+    tools = body.tools or []
+    if tools:
+        shape = "with_tools"
+    elif not body.stream and body.max_tokens in (2112, 10240):
+        shape = "possible_auto_check"
+    else:
+        shape = "tool_free"
+    blocks = [
+        block
+        for message in body.messages
+        if isinstance(message.content, list)
+        for block in message.content
+    ]
+    route = resolve_route(body.model, routes, aliases, families)
+    return {
+        "client_route": route,
+        "client_context_window": routes[route].context_window if route is not None else None,
+        "client_request_shape": shape,
+        "client_request_class_hint": _header_hint(
+            request,
+            "x-claude-code-request-class",
+            frozenset({"main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"}),
+        ),
+        "client_compaction_hint": _header_hint(
+            request, "x-claude-code-compaction", frozenset({"auto", "manual", "reactive"})
+        ),
+        "client_context_compacted_hint": _header_hint(
+            request, "x-claude-code-context-compacted", frozenset({"auto", "manual", "reactive"})
+        ),
+        "client_first_party_compaction_hint": _header_hint(
+            request, "x-cc-compaction-request", frozenset({"auto", "manual", "reactive"})
+        ),
+        "client_first_party_context_compacted_hint": _header_hint(
+            request, "x-cc-context-compacted", frozenset({"auto", "manual", "reactive"})
+        ),
+        "client_session_header_status": session_status,
+        "client_messages": len(body.messages),
+        "client_user_messages": sum(message.role == "user" for message in body.messages),
+        "client_assistant_messages": sum(message.role == "assistant" for message in body.messages),
+        "client_system_messages": sum(message.role == "system" for message in body.messages),
+        "client_last_message_role": body.messages[-1].role,
+        "client_system_present": body.system is not None,
+        "client_tool_definitions": len(tools),
+        "client_tool_uses": sum(block.get("type") == "tool_use" for block in blocks),
+        "client_tool_results": sum(block.get("type") == "tool_result" for block in blocks),
+        "client_images": sum(block.get("type") == "image" for block in blocks),
+        "client_compaction_blocks": _compaction_blocks(body),
+        "client_context_management_present": body.context_management is not None,
+        "client_stop_sequences": len(body.stop_sequences or []),
+        "client_structured_output": bool(body.output_format)
+        or bool(body.output_config and body.output_config.format),
+    }
+
+
+def _header_hint(request: Request, name: str, values: frozenset[str]) -> str:
+    headers = request.headers.getlist(name)
+    if not headers:
+        return "missing"
+    if len(headers) != 1:
+        return "multiple"
+    return headers[0] if headers[0] in values else "unknown"
+
+
+def _compaction_blocks(body: MessagesRequest) -> int:
+    return sum(
+        block.get("type") in ("compaction", "compact")
+        for message in body.messages
+        if isinstance(message.content, list)
+        for block in message.content
+    )
+
+
+def _trace_rejection(request: Request, stage: str, status: int, **fields: TraceValue) -> None:
+    if request.method != "POST" or request.url.path != "/v1/messages":
+        return
+    sink: TraceSink | None = request.app.state.openai_trace
+    if sink is None:
+        return
+    with suppress(Exception):
+        sink(
+            "request_rejected",
+            request_id=secrets.token_hex(16),
+            stage=stage,
+            http_status=status,
+            declared_body_bytes=getattr(request.state, "declared_body_bytes", None),
+            received_body_bytes=getattr(request.state, "received_body_bytes", None),
+            **fields,
+        )
+
+
+def _trace_translation_rejection(
+    request: Request, exc: InvalidMessagesRequestError, status: int, body: MessagesRequest
+) -> None:
+    if request.app.state.openai_trace is not None:
+        _trace_rejection(
+            request,
+            "unknown_model" if isinstance(exc, UnknownModelError) else "translation",
+            status,
+            client_context_management_present=body.context_management is not None,
+            client_compaction_blocks=_compaction_blocks(body),
+        )
+
+
+async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
+    if request.app.state.openai_trace is not None:
+        details = (
+            exc.errors(include_input=False, include_context=False, include_url=False)
+            if isinstance(exc, ValidationError)
+            else []
+        )
+        stage = (
+            "malformed_json"
+            if any(error["type"] == "json_invalid" for error in details)
+            else "validation"
+        )
+        _trace_rejection(request, stage, 400)
     return _error_json(
         ErrorResponse(400, "invalid_request_error", "Send a valid Claude Messages request body.")
     )
 
 
-async def _body_size_error(_request: Request, _exc: Exception) -> JSONResponse:
+async def _body_size_error(request: Request, _exc: Exception) -> JSONResponse:
+    _trace_rejection(request, "body_size", 413)
     return _error_json(ErrorResponse(413, "request_too_large", "The request exceeds 32 MiB."))
 
 
-async def _auth_error(_request: Request, _exc: Exception) -> JSONResponse:
+async def _auth_error(request: Request, _exc: Exception) -> JSONResponse:
+    _trace_rejection(request, "authentication", 401)
     return _error_json(
         ErrorResponse(401, "authentication_error", "Supply this launch's Claudex gateway token.")
     )
 
 
-async def _client_disconnect(_request: Request, _exc: Exception) -> Response:
+async def _client_disconnect(request: Request, _exc: Exception) -> Response:
+    _trace_rejection(request, "client_disconnect", 499)
     return Response(status_code=499)
 
 
@@ -216,46 +402,67 @@ def _sse(payload: Payload) -> bytes:
 
 class _InferenceResponse(Response):
     def __init__(
-        self, upstream: ResponsesClient, inference: InferenceRequest, session_id: str | None
+        self,
+        upstream: ResponsesClient,
+        inference: InferenceRequest,
+        session_id: str | None,
+        trace: ResponseTrace | None,
     ) -> None:
         super().__init__()
         self._upstream = upstream
         self._inference = inference
         self._session_id = session_id
+        self._trace = trace
+        self._outcome = "cancelled"
+        self._message_id: str | None = None
+        self._disconnected = False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        async with anyio.create_task_group() as tasks:
+        try:
+            async with anyio.create_task_group() as tasks:
 
-            async def cancel_on_disconnect() -> None:
-                while (await receive())["type"] != "http.disconnect":
-                    pass
-                tasks.cancel_scope.cancel()
+                async def cancel_on_disconnect() -> None:
+                    while (await receive())["type"] != "http.disconnect":
+                        pass
+                    self._disconnected = True
+                    tasks.cancel_scope.cancel()
 
-            tasks.start_soon(cancel_on_disconnect)
-            try:
-                await self._respond(scope, receive, send)
-            finally:
-                tasks.cancel_scope.cancel()
+                tasks.start_soon(cancel_on_disconnect)
+                try:
+                    await self._respond(scope, receive, send)
+                finally:
+                    tasks.cancel_scope.cancel()
+        finally:
+            if self._trace:
+                outcome = self._outcome
+                if self._disconnected and outcome == "cancelled":
+                    outcome = "disconnected"
+                self._trace.finish(outcome, message_id=self._message_id)
 
     async def _respond(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             async with self._upstream.events(
-                self._inference.payload, session_id=self._session_id
+                self._inference.payload, session_id=self._session_id, trace=self._trace
             ) as events:
                 translated = TranslatedInference(self._inference, events)
+                if self._trace:
+                    self._message_id = translated.message()["id"]
                 if self._inference.stream:
-                    await _write_stream(translated, send)
+                    self._outcome = await _write_stream(translated, send)
                 else:
                     await JSONResponse(await translated.collect())(scope, receive, send)
+                    self._outcome = "completed"
         except (GatewayError, InvalidMessagesRequestError, AccountError) as exc:
             await _error_json(gateway_error(exc))(scope, receive, send)
+            self._outcome = "gateway_error"
 
 
-async def _write_stream(translated: TranslatedInference, send: Send) -> None:
+async def _write_stream(translated: TranslatedInference, send: Send) -> str:
     headers = [(b"content-type", b"text/event-stream"), (b"cache-control", b"no-cache")]
     await send({"type": "http.response.start", "status": 200, "headers": headers})
     lock = anyio.Lock()
     terminal: Payload = {"type": "message_stop"}
+    outcome = "completed"
 
     async def write(payload: Payload) -> None:
         async with lock:
@@ -277,6 +484,8 @@ async def _write_stream(translated: TranslatedInference, send: Send) -> None:
                     await write(event)
         except GatewayError as exc:
             terminal = gateway_error(exc).payload()
+            outcome = "stream_error"
         finally:
             tasks.cancel_scope.cancel()
     await send({"type": "http.response.body", "body": _sse(terminal), "more_body": False})
+    return outcome

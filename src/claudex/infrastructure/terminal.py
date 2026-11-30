@@ -2,6 +2,7 @@ import json
 import os
 import subprocess  # nosec B404
 import sys
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -53,7 +54,15 @@ def _write_settings(directory: Path, settings: dict[str, Any]) -> Path:
     return path
 
 
-def _arguments(model: str, effort: str, settings: Path, args: list[str]) -> list[str]:
+def terminal_arguments(
+    model: str,
+    effort: str,
+    settings: Path,
+    args: list[str],
+    *,
+    aliases: Mapping[str, str] | None,
+    families: Mapping[str, str] | None,
+) -> list[str]:
     options = set()
     for arg in args:
         if arg == "--":
@@ -66,11 +75,12 @@ def _arguments(model: str, effort: str, settings: Path, args: list[str]) -> list
         defaults.extend(("--settings", str(settings)))
     if "--effort" not in options and "--settings" not in options:
         defaults.extend(("--effort", effort))
-    return [*defaults, *args]
+    return [*defaults, *_mapped_models(args, aliases, families)]
 
 
-def _mapped_models(snapshot: GatewaySnapshot, args: list[str]) -> list[str]:
-    aliases, families = snapshot.route_aliases, snapshot.route_families
+def _mapped_models(
+    args: list[str], aliases: Mapping[str, str] | None, families: Mapping[str, str] | None
+) -> list[str]:
     visible = args[: args.index("--")] if "--" in args else args
     if (
         aliases is None
@@ -110,7 +120,14 @@ def launch_terminal(claude_bin: str, snapshot: GatewaySnapshot, args: list[str])
     settings["env"]["no_proxy"] = env["no_proxy"]
     with TemporaryDirectory(prefix="claudex-cli-") as temporary:
         settings_path = _write_settings(Path(temporary), settings)
-        arguments = _arguments(model, effort, settings_path, _mapped_models(snapshot, args))
+        arguments = terminal_arguments(
+            model,
+            effort,
+            settings_path,
+            args,
+            aliases=snapshot.route_aliases,
+            families=snapshot.route_families,
+        )
         return launch_native(claude_bin, arguments, env=env)
 
 

@@ -9,7 +9,13 @@ import socket
 import subprocess  # nosec B404
 import sys
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import (
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from hashlib import sha256
@@ -25,7 +31,9 @@ from claudex.api.gateway import create_gateway
 from claudex.config.launch import Launch
 from claudex.domain.accounts import TokenProvider
 from claudex.infrastructure.gateway_settings import GatewayLaunch, GatewaySettingsStore
+from claudex.infrastructure.terminal import terminal_arguments
 from claudex.observability.logging import cache_log_file
+from claudex.observability.openai_trace import TraceSink, open_trace
 
 DEFAULT_PORT = 8765
 _LOOPBACK = "127.0.0.1"
@@ -34,6 +42,14 @@ _BACKLOG = 2048
 
 class LaunchError(Exception):
     pass
+
+
+def trace_capture(directory: Path) -> AbstractContextManager[TraceSink]:
+    if sys.platform == "win32":
+        from claudex.infrastructure.windows_security import make_private
+
+        return open_trace(directory, make_private=make_private)
+    return open_trace(directory)
 
 
 class _LocalServer(uvicorn.Server):
@@ -156,6 +172,8 @@ async def _local_gateway(
     port: int,
     persistence: _PersistentGateway | None = None,
     stop: asyncio.Event | None = None,
+    *,
+    openai_trace: TraceSink | None = None,
 ) -> AsyncIterator[_LocalGateway]:
     with (
         socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
@@ -189,6 +207,7 @@ async def _local_gateway(
                 **{wire: route for route, wire in launch.desktop_models.items()},
             },
             families=launch.families,
+            openai_trace=openai_trace,
         )
         server = _LocalServer(
             uvicorn.Config(
@@ -251,11 +270,24 @@ async def run_claude(
     launch: Launch,
     effort: str | None,
     args: list[str],
+    *,
+    openai_trace: TraceSink | None = None,
 ) -> int:
     loop = asyncio.get_running_loop()
-    async with _local_gateway(client, provider, launch, 0) as gateway:
+    async with _local_gateway(client, provider, launch, 0, openai_trace=openai_trace) as gateway:
         env = launch.environment(dict(os.environ), gateway.url, gateway.token)
-        flags = launch.arguments(gateway.settings_path, effort, args)
+        flags = (
+            launch.arguments(gateway.settings_path, effort, args)
+            if openai_trace is None
+            else terminal_arguments(
+                launch.model,
+                launch.effective_effort(effort),
+                gateway.settings_path,
+                args,
+                aliases=launch.aliases,
+                families=launch.families,
+            )
+        )
         child = None
         signals: dict[signal.Signals, Any] = {}
         try:
@@ -288,6 +320,7 @@ async def serve_gateway(
     binding: str | None = None,
     restart: GatewayLaunch | None = None,
     expected_binding: str | None = None,
+    trace_directory: Path | None = None,
 ) -> int:
     if not 0 <= port <= 65535:
         raise LaunchError("The port must be between 0 and 65535.")
@@ -328,8 +361,11 @@ async def serve_gateway(
             persistence.store.running_instance() if persistence is not None else nullcontext()
         )
         log_path = state_dir / "gateways" / "cache.jsonl" if state_dir is not None else None
-        with instance, cache_log_file(log_path):
-            async with _local_gateway(client, provider, launch, port, persistence, stop) as gateway:
+        capture = trace_capture(trace_directory) if trace_directory is not None else nullcontext()
+        with instance, cache_log_file(log_path), capture as trace:
+            async with _local_gateway(
+                client, provider, launch, port, persistence, stop, openai_trace=trace
+            ) as gateway:
                 if stop.is_set():
                     return 0
                 arguments = [claude_bin, *launch.arguments(gateway.settings_path, effort, [])]
@@ -339,6 +375,8 @@ async def serve_gateway(
                     else shlex.join(arguments)
                 )
                 print(gateway.url, command, sep="\n", flush=True)
+                if trace_directory is not None:
+                    print(f"OpenAI trace  {trace_directory / 'openai.jsonl'}", flush=True)
                 return await _wait_for_stop(gateway.task, stop)
     finally:
         _restore_signals(loop, signals)

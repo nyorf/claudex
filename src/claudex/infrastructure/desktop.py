@@ -34,6 +34,12 @@ _CONTEXT_ENV = "CLAUDE_CODE_MAX_CONTEXT_TOKENS"
 _COMPACTION_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _MODEL_RECEIPT = f".claudex-models-{_PROFILE_ID}.json"
+_CLASSIFIER_RECEIPT = f".claudex-classifier-{_PROFILE_ID}.json"
+_CLASSIFIER_FIELDS = ("autoModeClassifierModel", "inferenceGatewayAutoModeServerChecks")
+_RESTRICTED_CLASSIFIER = re.compile(
+    r"^(?:[a-z0-9-]+\.)*(?:anthropic\.)?claude-(?:opus-5(?:-5)?|sonnet-5-5)(?:-|$)",
+    re.IGNORECASE,
+)
 _PROFILE_CONFLICTS = {
     "bootstrapUrl",
     "deploymentMode",
@@ -86,6 +92,10 @@ def configure_desktop(
             profile["inferenceModels"] = _desktop_models(
                 gateway_settings, effort_levels, desktop_models, desktop_families
             )
+        classifier = _desktop_classifier(gateway_settings, desktop_models)
+        if classifier is not None:
+            profile["autoModeClassifierModel"] = classifier
+            profile["inferenceGatewayAutoModeServerChecks"] = False
         if not export:
             _check_directory(home)
             _check_app()
@@ -132,7 +142,15 @@ def launch_desktop(
         )
         with _locked(root, ".claudex-desktop.lock"):
             _check_app(command="claudex desktop")
-            _check_active_profile(root, state_dir.resolve(), port, url, token, expected)
+            _check_active_profile(
+                root,
+                state_dir.resolve(),
+                port,
+                url,
+                token,
+                expected,
+                _desktop_classifier(gateway_settings, desktop_models),
+            )
             if before_open is not None:
                 before_open()
             _open_desktop(window)
@@ -219,7 +237,39 @@ def _desktop_models(
             if len(levels) < len(_EFFORTS):
                 row["maxEffort"] = _EFFORTS[len(levels) - 1]
         result.append(row)
+    classifier = _desktop_classifier(settings, model_ids)
+    env = settings.get("env")
+    route = env.get("CLAUDE_CODE_AUTO_MODE_MODEL") if isinstance(env, dict) else None
+    if classifier is not None and classifier == route and model_ids is not None:
+        wire = model_ids.get(classifier)
+        if wire is not None and wire != classifier:
+            if any(row["name"] == classifier for row in result):
+                raise GatewaySettingsError(
+                    "The Desktop classifier model conflicts with another model. "
+                    "Choose a different Auto mode model."
+                )
+            result.append({"name": classifier, "labelOverride": labels[classifier]})
     return result
+
+
+def _desktop_classifier(settings: Settings, model_ids: Mapping[str, str] | None) -> str | None:
+    env = settings.get("env")
+    route = env.get("CLAUDE_CODE_AUTO_MODE_MODEL") if isinstance(env, dict) else None
+    if route is None:
+        return None
+    available = _route_models(settings)
+    if not isinstance(route, str) or not route or available is None or route not in available:
+        raise GatewaySettingsError(
+            "The Auto mode model is unavailable. Restart the gateway with a valid model map."
+        )
+    if model_ids is None:
+        return route
+    wire = model_ids.get(route)
+    if not isinstance(wire, str) or re.fullmatch(r"[A-Za-z0-9._-]{1,128}", wire) is None:
+        raise GatewaySettingsError(
+            "The Desktop Auto mode model is unavailable. Restart the Claudex gateway."
+        )
+    return route if _RESTRICTED_CLASSIFIER.match(wire) else wire
 
 
 def _check_active_profile(
@@ -229,6 +279,7 @@ def _check_active_profile(
     url: str,
     token: str,
     expected: list[Settings] | None,
+    classifier: str | None,
 ) -> None:
     unavailable = "The matching Claudex profile is inactive. Run claudex configure desktop."
     library = root / "configLibrary"
@@ -251,7 +302,15 @@ def _check_active_profile(
     ):
         raise DesktopProfileSetupError(unavailable)
     _check_model_ownership(root, profile)
+    owned_classifier = _check_classifier_ownership(root, profile)
     _merge_profile(profile, profile)
+    if classifier is not None and (
+        profile.get("autoModeClassifierModel") != classifier
+        or profile.get("inferenceGatewayAutoModeServerChecks") is not False
+    ):
+        raise DesktopProfileSetupError(unavailable)
+    if classifier is None and owned_classifier:
+        raise DesktopProfileSetupError(unavailable)
     if (expected is None and profile.get("modelDiscoveryEnabled") is not True) or (
         expected is not None
         and (
@@ -509,7 +568,9 @@ def _activate_profile(root: Path, helper: Path, script: bytes, profile: Settings
     meta = _applied_profile(old_meta, library)
     current = _read(profile_path)
     _check_model_ownership(root, current)
-    profile = _merge_profile(current, profile)
+    profile, owned_classifier, requested_classifier = _merge_classifier_profile(
+        root, current, profile
+    )
     library.mkdir(mode=0o700, parents=True, exist_ok=True)
     helper_changed = _write_helper(helper, script)
     if "inferenceModels" in profile:
@@ -518,11 +579,22 @@ def _activate_profile(root: Path, helper: Path, script: bytes, profile: Settings
         _write_private_json(
             root / _MODEL_RECEIPT, {"digests": list(dict.fromkeys((old_digest, new_digest)))}
         )
+    if requested_classifier or owned_classifier:
+        old_classifier = _classifier_digest(current)
+        new_classifier = _classifier_digest(profile)
+        _write_private_json(
+            root / _CLASSIFIER_RECEIPT,
+            {"digests": list(dict.fromkeys((old_classifier, new_classifier)))},
+        )
     profile_changed = _write_private_json(profile_path, profile)
     if "inferenceModels" in profile:
         _write_private_json(root / _MODEL_RECEIPT, {"digests": [new_digest]})
     elif current and "inferenceModels" in current:
         (root / _MODEL_RECEIPT).unlink(missing_ok=True)
+    if requested_classifier:
+        _write_private_json(root / _CLASSIFIER_RECEIPT, {"digests": [new_classifier]})
+    elif owned_classifier:
+        (root / _CLASSIFIER_RECEIPT).unlink(missing_ok=True)
     if old_meta != meta:
         _write(meta_path, meta)
     if old_mode.get("deploymentMode") != "3p":
@@ -533,6 +605,48 @@ def _activate_profile(root: Path, helper: Path, script: bytes, profile: Settings
 
 def _model_digest(models: object) -> str:
     return sha256(json.dumps(models, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _classifier_digest(profile: Settings | None) -> str:
+    fields = {field: profile[field] for field in _CLASSIFIER_FIELDS if profile and field in profile}
+    return _model_digest(fields)
+
+
+def _merge_classifier_profile(
+    root: Path, current: Settings | None, profile: Settings
+) -> tuple[Settings, bool, bool]:
+    owned = _check_classifier_ownership(root, current)
+    requested = "autoModeClassifierModel" in profile
+    if (
+        requested
+        and current is not None
+        and not owned
+        and any(field in current for field in _CLASSIFIER_FIELDS)
+    ):
+        raise GatewaySettingsError(
+            "The Claudex Desktop profile has custom Auto mode settings. "
+            "Keep them and use claudex configure desktop --export to create a separate profile."
+        )
+    merged = _merge_profile(current, profile)
+    if owned and not requested:
+        for field in _CLASSIFIER_FIELDS:
+            merged.pop(field, None)
+    return merged, owned, requested
+
+
+def _check_classifier_ownership(root: Path, current: Settings | None) -> bool:
+    path = root / _CLASSIFIER_RECEIPT
+    info = _file_info(path, private=True)
+    if info is None:
+        return False
+    receipt = _read(path, private=True) if info.st_uid == os.getuid() else None
+    digests = receipt.get("digests") if receipt else None
+    if not isinstance(digests, list) or _classifier_digest(current) not in digests:
+        raise GatewaySettingsError(
+            "The Claudex Desktop profile has conflicting Auto mode settings. "
+            "Keep them and use claudex configure desktop --export to create a separate profile."
+        )
+    return True
 
 
 def _check_model_ownership(root: Path, current: Settings | None) -> None:

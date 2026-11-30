@@ -231,6 +231,7 @@ async def test_saved_gateway_migrates_previous_binding_without_changing_token(
         publish(self, *args, **kwargs)
 
     monkeypatch.setattr(GatewaySettingsStore, "publish", wait_before_publish)
+    trace_directory = tmp_path / "trace"
     async with httpx2.AsyncClient() as client:
         task = asyncio.create_task(
             serve_gateway(
@@ -242,6 +243,7 @@ async def test_saved_gateway_migrates_previous_binding_without_changing_token(
                 state_dir=tmp_path,
                 binding="synthetic-registration",
                 expected_binding=legacy,
+                trace_directory=trace_directory,
             )
         )
         try:
@@ -259,6 +261,9 @@ async def test_saved_gateway_migrates_previous_binding_without_changing_token(
     assert snapshot.binding == _gateway_binding("synthetic-registration", launch, "high")
     assert snapshot.settings["env"]["ANTHROPIC_AUTH_TOKEN"] == token
     assert snapshot.desktop_models == launch.desktop_models
+    trace = (trace_directory / "openai.jsonl").read_text(encoding="utf-8")
+    assert '"event":"trace_started"' in trace and '"event":"trace_finished"' in trace
+    assert token not in trace
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,7 @@ from claudex.config.models import load_model_map
 from claudex.domain.accounts import AccountError
 from claudex.domain.models import ModelRoute
 from claudex.infrastructure.catalog import CatalogModel
+from claudex.observability.openai_trace import TraceValue
 
 type Payload = dict[str, Any]
 _GATEWAY_TOKEN = "synthetic-gateway-secret"
@@ -1013,8 +1014,13 @@ class BlockedStream(httpx2.AsyncByteStream):
         self.closed.set()
 
 
-async def test_client_disconnect_cancels_and_closes_inference_stream() -> None:
+@pytest.mark.parametrize("traced", [True, False])
+async def test_client_disconnect_cancels_and_closes_inference_stream(traced: bool) -> None:
     stream = BlockedStream()
+    trace_records: dict[str, dict[str, TraceValue]] = {}
+
+    def trace(event: str, /, **fields: TraceValue) -> None:
+        trace_records[event] = fields
 
     def open_stream(_request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream)
@@ -1039,6 +1045,7 @@ async def test_client_disconnect_cancels_and_closes_inference_stream() -> None:
             client=upstream,
             token_provider=Tokens(),
             gateway_token=_GATEWAY_TOKEN,
+            openai_trace=trace if traced else None,
         )
         scope = {
             "type": "http",
@@ -1054,6 +1061,10 @@ async def test_client_disconnect_cancels_and_closes_inference_stream() -> None:
             await app(scope, receive, send)
     assert stream.closed.is_set()
     assert sent[-1]["more_body"]
+    if traced:
+        assert trace_records["request_finished"]["outcome"] == "disconnected"
+        assert trace_records["upstream_attempt_finished"]["upstream_outcome"] == "cancelled"
+        assert trace_records["upstream_attempt_finished"]["input_tokens"] is None
 
 
 async def test_temporary_account_failure_is_reported_before_stream_starts() -> None:

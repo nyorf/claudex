@@ -604,3 +604,218 @@ def test_model_receipt_recovers_interrupted_profile_update(
     desktop.configure_desktop(tmp_path, state, 8765, settings, _COMMAND, effort_levels=updated)
     assert len(_json(root / desktop._MODEL_RECEIPT)["digests"]) == 1
     assert "maxEffort" not in _json(profile_path)["inferenceModels"][0]
+
+
+def _checker_settings(route: str | None = "claudex-haiku") -> dict[str, Any]:
+    settings = _gateway_settings()
+    settings["availableModels"] = ["claudex-opus", "claudex-haiku"]
+    settings["modelPicker"] = {
+        "options": [
+            {"model": "claudex-opus", "label": "GPT Sol"},
+            {"model": "claudex-haiku", "label": "GPT Luna"},
+        ]
+    }
+    settings["modelSettings"]["claudex-haiku"] = {
+        "effortLevel": "medium",
+        "autoCompactWindow": 872_000,
+    }
+    if route is not None:
+        settings["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"] = route
+    return settings
+
+
+_CHECKER_LEVELS = {
+    "claudex-opus": ("low", "medium", "high", "xhigh", "max"),
+    "claudex-haiku": ("low", "medium", "high", "xhigh", "max"),
+}
+_CHECKER_MODELS = {
+    "claudex-opus": "claude-opus-5-5",
+    "claudex-haiku": "claude-haiku-5-5",
+}
+
+
+@pytest.mark.parametrize(
+    ("route", "expected", "listed"),
+    [
+        ("claudex-haiku", "claude-haiku-5-5", 2),
+        ("claudex-opus", "claudex-opus", 3),
+    ],
+)
+def test_desktop_exports_checker_without_replacing_model_picker(
+    tmp_path: Path, route: str, expected: str, listed: int
+) -> None:
+    output = desktop.configure_desktop(
+        tmp_path,
+        tmp_path / "state",
+        8765,
+        _checker_settings(route),
+        _COMMAND,
+        export=True,
+        effort_levels=_CHECKER_LEVELS,
+        desktop_models=_CHECKER_MODELS,
+        desktop_families={"opus": "claudex-opus", "haiku": "claudex-haiku"},
+    )
+    assert isinstance(output, Path)
+    profile = _json(output)
+    assert profile["autoModeClassifierModel"] == expected
+    assert profile["inferenceGatewayAutoModeServerChecks"] is False
+    assert len(profile["inferenceModels"]) == listed
+    assert {"claude-opus-5-5", "claude-haiku-5-5", expected} <= {
+        model["name"] for model in profile["inferenceModels"]
+    }
+
+
+@pytest.mark.parametrize(
+    ("route", "models", "message"),
+    [
+        ("claudex-missing", _CHECKER_MODELS, "unavailable"),
+        ("claudex-haiku", {"claudex-opus": "claude-opus-5-5"}, "incomplete"),
+        (
+            "claudex-opus",
+            {"claudex-opus": "claude-opus-5-5", "claudex-haiku": "claudex-opus"},
+            "conflicts",
+        ),
+    ],
+)
+def test_desktop_rejects_invalid_checker_before_writing(
+    tmp_path: Path, route: str, models: dict[str, str], message: str
+) -> None:
+    with pytest.raises(GatewaySettingsError, match=message):
+        desktop.configure_desktop(
+            tmp_path,
+            tmp_path / "state",
+            8765,
+            _checker_settings(route),
+            _COMMAND,
+            export=True,
+            effort_levels=_CHECKER_LEVELS,
+            desktop_models=models,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_desktop_checker_refreshes_and_clears_owned_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    settings = _checker_settings()
+    options = {"effort_levels": _CHECKER_LEVELS, "desktop_models": _CHECKER_MODELS}
+    assert desktop.configure_desktop(tmp_path, state, 8765, settings, _INSTALLED_COMMAND, **options)
+    root = _support(tmp_path) / "Claude-3p"
+    profile_path = root / "configLibrary" / f"{desktop._PROFILE_ID}.json"
+    assert _json(profile_path)["autoModeClassifierModel"] == "claude-haiku-5-5"
+    receipt = root / desktop._CLASSIFIER_RECEIPT
+    assert stat.S_IMODE(receipt.stat().st_mode) == 0o600
+    monkeypatch.setattr(desktop, "_open_desktop", lambda _: None)
+    desktop.launch_desktop(tmp_path, state, 8765, settings, **options)
+
+    updated = _checker_settings("claudex-opus")
+    with pytest.raises(desktop.DesktopProfileSetupError):
+        desktop.launch_desktop(tmp_path, state, 8765, updated, **options)
+    assert desktop.configure_desktop(tmp_path, state, 8765, updated, _INSTALLED_COMMAND, **options)
+    desktop.launch_desktop(tmp_path, state, 8765, updated, **options)
+    assert _json(profile_path)["autoModeClassifierModel"] == "claudex-opus"
+
+    omitted = _checker_settings(None)
+    with pytest.raises(desktop.DesktopProfileSetupError):
+        desktop.launch_desktop(tmp_path, state, 8765, omitted, **options)
+    assert desktop.configure_desktop(tmp_path, state, 8765, omitted, _INSTALLED_COMMAND, **options)
+    profile = _json(profile_path)
+    assert "autoModeClassifierModel" not in profile
+    assert "inferenceGatewayAutoModeServerChecks" not in profile
+    assert not receipt.exists()
+    desktop.launch_desktop(tmp_path, state, 8765, omitted, **options)
+
+
+def test_desktop_command_configures_the_checker_from_gateway_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    snapshot = GatewaySnapshot(
+        _checker_settings(),
+        "binding",
+        None,
+        effort_levels=_CHECKER_LEVELS,
+        desktop_models=_CHECKER_MODELS,
+        desktop_families={"opus": "claudex-opus", "haiku": "claudex-haiku"},
+    )
+    opened: list[int] = []
+    monkeypatch.setattr(cli, "_desktop_paths", lambda _: (tmp_path, state))
+    monkeypatch.setattr(cli, "_active_port", lambda _: 8765)
+    monkeypatch.setattr(cli, "_acquire_proxy", lambda *_: snapshot)
+    monkeypatch.setattr(desktop, "_open_desktop", opened.append)
+    monkeypatch.setattr(sys, "argv", ["claudex", "desktop"])
+    assert cli.main() == 0
+    profile = _json(
+        _support(tmp_path) / "Claude-3p" / "configLibrary" / f"{desktop._PROFILE_ID}.json"
+    )
+    assert profile["autoModeClassifierModel"] == "claude-haiku-5-5"
+    assert profile["inferenceGatewayAutoModeServerChecks"] is False
+    assert opened == [872_000]
+
+
+def test_desktop_preserves_user_owned_classifier_settings(tmp_path: Path) -> None:
+    assert _configure(tmp_path)
+    profile_path = (
+        _support(tmp_path) / "Claude-3p" / "configLibrary" / f"{desktop._PROFILE_ID}.json"
+    )
+    profile = _json(profile_path)
+    profile["autoModeClassifierModel"] = "user-model"
+    profile_path.write_text(json.dumps(profile))
+    assert not _configure(tmp_path)
+    assert _json(profile_path)["autoModeClassifierModel"] == "user-model"
+    with pytest.raises(GatewaySettingsError, match="custom Auto mode"):
+        desktop.configure_desktop(
+            tmp_path, tmp_path / "state with spaces", 8765, _checker_settings(), _COMMAND
+        )
+    assert _json(profile_path)["autoModeClassifierModel"] == "user-model"
+
+
+@pytest.mark.parametrize("fail_after_profile", [False, True])
+def test_classifier_receipt_recovers_interrupted_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_after_profile: bool
+) -> None:
+    state = tmp_path / "state"
+    assert desktop.configure_desktop(
+        tmp_path,
+        state,
+        8765,
+        _checker_settings(),
+        _COMMAND,
+        effort_levels=_CHECKER_LEVELS,
+        desktop_models=_CHECKER_MODELS,
+    )
+    root = _support(tmp_path) / "Claude-3p"
+    profile_path = root / "configLibrary" / f"{desktop._PROFILE_ID}.json"
+    write_json = desktop._write_private_json
+
+    def interrupted(path: Path, data: desktop.Settings) -> bool:
+        if path == profile_path:
+            if fail_after_profile:
+                write_json(path, data)
+            raise OSError("interrupted")
+        return write_json(path, data)
+
+    with monkeypatch.context() as context:
+        context.setattr(desktop, "_write_private_json", interrupted)
+        with pytest.raises(GatewaySettingsError, match="could not access"):
+            desktop.configure_desktop(
+                tmp_path,
+                state,
+                8765,
+                _checker_settings(None),
+                _COMMAND,
+                effort_levels=_CHECKER_LEVELS,
+                desktop_models=_CHECKER_MODELS,
+            )
+    desktop.configure_desktop(
+        tmp_path,
+        state,
+        8765,
+        _checker_settings(None),
+        _COMMAND,
+        effort_levels=_CHECKER_LEVELS,
+        desktop_models=_CHECKER_MODELS,
+    )
+    assert "autoModeClassifierModel" not in _json(profile_path)
+    assert not (root / desktop._CLASSIFIER_RECEIPT).exists()
