@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
+from hashlib import sha256
 from hmac import compare_digest
 from pathlib import Path
 from secrets import token_urlsafe
@@ -75,6 +76,7 @@ class GatewaySnapshot(NamedTuple):
     desktop_families: dict[str, str] | None = None
     route_aliases: dict[str, str] | None = None
     route_families: dict[str, str] | None = None
+    predecessor: tuple[str, str] | None = None
 
 
 def _route_models(settings: Settings) -> list[str] | None:
@@ -175,7 +177,9 @@ _EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
 @contextmanager
-def _locked(directory: Path, filename: str, *, private: bool = False) -> Iterator[None]:
+def _locked(
+    directory: Path, filename: str, *, private: bool = False, timeout: float = 10
+) -> Iterator[None]:
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = directory.lstat()
@@ -190,7 +194,7 @@ def _locked(directory: Path, filename: str, *, private: bool = False) -> Iterato
         lock_path = directory / filename
         # filelock opens and truncates the lock file, so reject unsafe existing entries first
         _file_info(lock_path, private=True)
-        with FileLock(lock_path, timeout=10, mode=0o600):
+        with FileLock(lock_path, timeout=timeout, mode=0o600):
             yield
     except Timeout:
         raise GatewaySettingsError("Gateway settings are busy. Try again shortly.") from None
@@ -320,27 +324,43 @@ class GatewaySettingsStore:
         except Timeout:
             raise GatewaySettingsError("A Claudex proxy is already starting or running.") from None
 
-    def load(self, port: int, binding: str, *, reuse_only: bool = False) -> str:
+    def load(
+        self,
+        port: int,
+        binding: str,
+        *,
+        reuse_only: bool = False,
+        expected_token: str | None = None,
+    ) -> str:
         path = self._directory / _port_filename(port)
         if not isinstance(binding, str) or not binding:
             raise GatewaySettingsError("A saved account is required for a persistent gateway.")
         with _locked(self._directory, "gateway.lock", private=True):
             record = _read(path, private=True)
             if record is not None and record.get("binding") == binding:
-                return _record_token(record)
+                token = _record_token(record)
+                if expected_token is not None and not _tokens_equal(expected_token, token):
+                    raise GatewaySettingsError(
+                        "The saved gateway changed. Run claudex serve again."
+                    )
+                return token
             if reuse_only:
                 raise GatewaySettingsError("The saved gateway changed. Run claudex serve again.")
             token = token_urlsafe(32)
             _write(path, {"binding": binding, "token": token})
             return token
 
-    def migrate_binding(self, port: int, previous: str, current: str) -> None:
+    def migrate_binding(
+        self, port: int, previous: str, current: str, *, expected_token: str | None = None
+    ) -> None:
         path = self._directory / _port_filename(port)
         with _locked(self._directory, "gateway.lock", private=True):
             record = _read(path, private=True)
             if record is None or record.get("binding") != previous:
                 raise GatewaySettingsError("The saved gateway changed. Run claudex serve again.")
-            _record_token(record)
+            token = _record_token(record)
+            if expected_token is not None and not _tokens_equal(expected_token, token):
+                raise GatewaySettingsError("The saved gateway changed. Run claudex serve again.")
             _write(path, {**record, "binding": current})
 
     def publish(
@@ -356,19 +376,33 @@ class GatewaySettingsStore:
         desktop_families: dict[str, str] | None = None,
         route_aliases: dict[str, str] | None = None,
         route_families: dict[str, str] | None = None,
+        predecessor: tuple[str, str] | None = None,
+        predecessor_settings: Settings | None = None,
+        predecessor_snapshot: GatewaySnapshot | None = None,
     ) -> None:
         path = self._directory / _port_filename(port)
         with _locked(self._directory, "gateway.lock", private=True):
             record = _read(path, private=True)
+            expected_binding, expected_token = predecessor or (binding, token)
             if (
                 record is None
-                or record.get("binding") != binding
-                or not _tokens_equal(token, _record_token(record))
+                or record.get("binding") != expected_binding
+                or not _tokens_equal(expected_token, _record_token(record))
+                or (predecessor is not None and record.get("settings") != predecessor_settings)
+                or (
+                    predecessor_snapshot is not None
+                    and not _matches_snapshot(record, predecessor_snapshot)
+                )
             ):
                 raise GatewaySettingsError("The gateway credential no longer matches this port.")
             if not _matches_gateway(settings, port, token):
                 raise GatewaySettingsError("The Claude settings do not match the gateway.")
-            update = {**record, "settings": settings}
+            update = {**record, "binding": binding, "token": token, "settings": settings}
+            if predecessor is not None:
+                update["predecessor"] = [
+                    expected_binding,
+                    sha256(expected_token.encode()).hexdigest(),
+                ]
             if effort_levels is None:
                 update.pop("effort_levels", None)
             else:
@@ -432,7 +466,38 @@ class GatewaySettingsStore:
                 if "route_aliases" in record or "route_families" in record
                 else (None, None)
             )
-            return GatewaySnapshot(settings, binding, launch, efforts, *desktop, *routes)
+            previous = record.get("predecessor")
+            if previous is not None and (
+                not isinstance(previous, list)
+                or len(previous) != 2
+                or not all(
+                    isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
+                    for item in previous
+                )
+            ):
+                raise GatewaySettingsError("Saved gateway transition is invalid.")
+            predecessor = (previous[0], previous[1]) if previous is not None else None
+            return GatewaySnapshot(
+                settings, binding, launch, efforts, *desktop, *routes, predecessor
+            )
+
+
+def _matches_snapshot(record: Settings, snapshot: GatewaySnapshot) -> bool:
+    expected = {
+        "settings": snapshot.settings,
+        "launch": snapshot.launch.record() if snapshot.launch is not None else None,
+        "effort_levels": (
+            {name: list(levels) for name, levels in snapshot.effort_levels.items()}
+            if snapshot.effort_levels is not None
+            else None
+        ),
+        "desktop_models": snapshot.desktop_models,
+        "desktop_families": snapshot.desktop_families,
+        "route_aliases": snapshot.route_aliases,
+        "route_families": snapshot.route_families,
+        "predecessor": list(snapshot.predecessor) if snapshot.predecessor is not None else None,
+    }
+    return all(record.get(name) == value for name, value in expected.items())
 
 
 def _record_token(record: Settings) -> str:
@@ -548,6 +613,7 @@ def _without_changes(
     configuration: _Configuration,
     *,
     restoring: bool = False,
+    strict: bool = False,
 ) -> Settings:
     result = deepcopy(current)
     changes = _changes(configuration.original, configuration.applied)
@@ -555,7 +621,7 @@ def _without_changes(
         value = _get(result, path)
         if (
             value != applied
-            and not _model_preference(path)
+            and (strict or not _model_preference(path))
             and (not restoring or value != original)
         ):
             _raise_conflict(path)
@@ -652,33 +718,96 @@ def configure_claude(claude_config_dir: Path, settings: Settings) -> bool:
     journal_path = claude_config_dir / ".claudex-settings.json"
     with _locked(claude_config_dir, ".claudex-settings.lock"):
         saved, configuration = _recover(settings_path, journal_path)
-        current = saved if saved is not None else {}
-        if configuration is None:
-            exists = saved is not None
-            original = current
-        else:
-            exists = configuration.original_exists
-            original = _without_changes(current, configuration)
-        settings = _preserve_no_proxy(original, settings)
-        updated = _apply_settings(original, settings)
-        new = _Configuration(exists, original, settings)
-        private_mode = _needs_private_mode(settings_path)
-        if current == updated and configuration is not None and settings == configuration.applied:
-            if private_mode:
-                _write(settings_path, current)
-                return True
+        return _configure_locked(settings_path, journal_path, saved, configuration, settings)
+
+
+def refresh_managed_claude(
+    claude_config_dir: Path, previous_token_digest: str, settings: Settings
+) -> bool:
+    if not claude_config_dir.exists():
+        return False
+    settings_path = claude_config_dir / "settings.json"
+    journal_path = claude_config_dir / ".claudex-settings.json"
+    with _locked(claude_config_dir, ".claudex-settings.lock", timeout=0.1):
+        journal = _read(journal_path, private=True)
+        if journal is None:
             return False
-        if current == updated and not private_mode:
-            _write(journal_path, new.record())
+        initial = _Configuration.parse(journal)
+        candidates = [initial]
+        if initial.prior is not None:
+            previous = initial.prior.get("configuration")
+            if isinstance(previous, dict):
+                candidates.append(_Configuration.parse(previous))
+        if not any(_owns_predecessor(item, previous_token_digest, settings) for item in candidates):
+            return False
+        saved, configuration = _recover(settings_path, journal_path)
+        if (
+            configuration is None
+            or saved is None
+            or not _owns_predecessor(configuration, previous_token_digest, settings)
+        ):
+            return False
+        _without_changes(saved, configuration, strict=True)
+        managed_paths = {path for path, _ in _managed_values(configuration.applied)}
+        for path, value in _managed_values(settings):
+            existing = _get(saved, path)
+            if path not in managed_paths and existing is not _MISSING and existing != value:
+                _raise_conflict(path)
+        return _configure_locked(settings_path, journal_path, saved, configuration, settings)
+
+
+def _owns_predecessor(
+    configuration: _Configuration, previous_token_digest: str, settings: Settings
+) -> bool:
+    new_env = settings.get("env")
+    managed_env = configuration.applied.get("env")
+    return (
+        isinstance(new_env, dict)
+        and isinstance(managed_env, dict)
+        and managed_env.get("ANTHROPIC_BASE_URL") == new_env.get("ANTHROPIC_BASE_URL")
+        and isinstance(managed_env.get("ANTHROPIC_AUTH_TOKEN"), str)
+        and managed_env["ANTHROPIC_AUTH_TOKEN"].isascii()
+        and compare_digest(
+            sha256(managed_env["ANTHROPIC_AUTH_TOKEN"].encode()).hexdigest(),
+            previous_token_digest,
+        )
+    )
+
+
+def _configure_locked(
+    settings_path: Path,
+    journal_path: Path,
+    saved: Settings | None,
+    configuration: _Configuration | None,
+    settings: Settings,
+) -> bool:
+    current = saved if saved is not None else {}
+    if configuration is None:
+        exists = saved is not None
+        original = current
+    else:
+        exists = configuration.original_exists
+        original = _without_changes(current, configuration)
+    settings = _preserve_no_proxy(original, settings)
+    updated = _apply_settings(original, settings)
+    new = _Configuration(exists, original, settings)
+    private_mode = _needs_private_mode(settings_path)
+    if current == updated and configuration is not None and settings == configuration.applied:
+        if private_mode:
+            _write(settings_path, current)
             return True
-        prior = {
-            "before": saved,
-            "after": updated,
-            "configuration": configuration.record() if configuration else None,
-        }
-        _write(journal_path, new.record(prior=prior))
-        _write(settings_path, updated)
+        return False
+    if current == updated and not private_mode:
         _write(journal_path, new.record())
+        return True
+    prior = {
+        "before": saved,
+        "after": updated,
+        "configuration": configuration.record() if configuration else None,
+    }
+    _write(journal_path, new.record(prior=prior))
+    _write(settings_path, updated)
+    _write(journal_path, new.record())
     return True
 
 

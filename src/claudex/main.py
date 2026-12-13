@@ -30,7 +30,13 @@ from anyio import to_thread
 from claudex.api.gateway import create_gateway
 from claudex.config.launch import Launch
 from claudex.domain.accounts import TokenProvider
-from claudex.infrastructure.gateway_settings import GatewayLaunch, GatewaySettingsStore
+from claudex.infrastructure.gateway_settings import (
+    GatewayLaunch,
+    GatewaySettingsError,
+    GatewaySettingsStore,
+    GatewaySnapshot,
+    refresh_managed_claude,
+)
 from claudex.infrastructure.terminal import terminal_arguments
 from claudex.observability.logging import cache_log_file
 from claudex.observability.openai_trace import TraceSink, open_trace
@@ -75,6 +81,9 @@ class _PersistentGateway:
     launch: GatewayLaunch | None = None
     reuse_only: bool = False
     previous_binding: str | None = field(default=None, repr=False)
+    predecessor: GatewaySnapshot | None = field(default=None, repr=False)
+    resume_snapshot: GatewaySnapshot | None = field(default=None, repr=False)
+    claude_config_dir: Path | None = None
 
 
 def _terminate(child: asyncio.subprocess.Process) -> None:
@@ -141,7 +150,12 @@ def _bind(listener: socket.socket, port: int, backlog: int) -> str:
 
 
 def _gateway_binding(
-    registration_id: str, launch: Launch, effort: str, *, legacy: bool = False
+    registration_id: str,
+    launch: Launch,
+    effort: str,
+    *,
+    legacy: bool = False,
+    unversioned: bool = False,
 ) -> str:
     # a stale Claude configuration must fail authentication when routing or context changes
     routes = {
@@ -160,6 +174,8 @@ def _gateway_binding(
         configuration.update(
             aliases=launch.aliases, families=launch.families, desktop_models=launch.desktop_models
         )
+    if not legacy and not unversioned:
+        configuration.update(version=2, auto_mode_model=launch.auto_mode_model)
     canonical = json.dumps(configuration, sort_keys=True, separators=(",", ":"))
     return sha256(canonical.encode()).hexdigest()
 
@@ -182,14 +198,31 @@ async def _local_gateway(
         base_url = _bind(listener, port, _BACKLOG)
         if persistence is not None and persistence.previous_binding is not None:
             await to_thread.run_sync(
-                persistence.store.migrate_binding,
+                partial(
+                    persistence.store.migrate_binding,
+                    expected_token=(
+                        persistence.resume_snapshot.settings["env"]["ANTHROPIC_AUTH_TOKEN"]
+                        if persistence.resume_snapshot is not None
+                        else None
+                    ),
+                ),
                 port,
                 persistence.previous_binding,
                 persistence.binding,
             )
         gateway_token = (
-            await to_thread.run_sync(
-                partial(persistence.store.load, reuse_only=persistence.reuse_only),
+            secrets.token_urlsafe(32)
+            if persistence is not None and persistence.predecessor is not None
+            else await to_thread.run_sync(
+                partial(
+                    persistence.store.load,
+                    reuse_only=persistence.reuse_only,
+                    expected_token=(
+                        persistence.resume_snapshot.settings["env"]["ANTHROPIC_AUTH_TOKEN"]
+                        if persistence.resume_snapshot is not None
+                        else None
+                    ),
+                ),
                 port,
                 persistence.binding,
             )
@@ -244,6 +277,20 @@ async def _local_gateway(
                     desktop_families=launch.desktop_families,
                     route_aliases=launch.aliases,
                     route_families=launch.families,
+                    predecessor=(
+                        (
+                            persistence.predecessor.binding,
+                            persistence.predecessor.settings["env"]["ANTHROPIC_AUTH_TOKEN"],
+                        )
+                        if persistence.predecessor is not None
+                        else None
+                    ),
+                    predecessor_settings=(
+                        persistence.predecessor.settings
+                        if persistence.predecessor is not None
+                        else None
+                    ),
+                    predecessor_snapshot=persistence.predecessor,
                 ),
                 port,
                 persistence.binding,
@@ -251,6 +298,33 @@ async def _local_gateway(
                 settings,
                 persistence.launch,
             )
+            previous_digest = (
+                sha256(
+                    persistence.predecessor.settings["env"]["ANTHROPIC_AUTH_TOKEN"].encode()
+                ).hexdigest()
+                if persistence.predecessor is not None
+                else (
+                    persistence.resume_snapshot.predecessor[1]
+                    if persistence.resume_snapshot is not None
+                    and persistence.resume_snapshot.predecessor is not None
+                    else None
+                )
+            )
+            if previous_digest is not None and persistence.claude_config_dir is not None:
+                try:
+                    await to_thread.run_sync(
+                        refresh_managed_claude,
+                        persistence.claude_config_dir,
+                        previous_digest,
+                        settings,
+                    )
+                except GatewaySettingsError:
+                    print(
+                        "Could not refresh managed Claude settings. "
+                        "Review them and run claudex configure again.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         gateway = asyncio.create_task(server.serve(sockets=[listener]))
         try:
             try:
@@ -320,6 +394,9 @@ async def serve_gateway(
     binding: str | None = None,
     restart: GatewayLaunch | None = None,
     expected_binding: str | None = None,
+    expected_snapshot: GatewaySnapshot | None = None,
+    prior_launches: tuple[Launch, ...] = (),
+    claude_config_dir: Path | None = None,
     trace_directory: Path | None = None,
 ) -> int:
     if not 0 <= port <= 65535:
@@ -331,14 +408,32 @@ async def serve_gateway(
             raise LaunchError("Saved gateway settings require a fixed port.")
         fingerprint = _gateway_binding(binding, launch, selected_effort)
         legacy_fingerprint = _gateway_binding(binding, launch, selected_effort, legacy=True)
-        if expected_binding is not None and expected_binding not in (
-            fingerprint,
-            legacy_fingerprint,
+        unversioned = _gateway_binding(binding, launch, selected_effort, unversioned=True)
+        same_router = (fingerprint, unversioned, legacy_fingerprint)
+        transition = False
+        checker_changed = any(
+            prior.auto_mode_model != launch.auto_mode_model for prior in prior_launches
+        )
+        if expected_binding is not None and (
+            expected_binding not in same_router or checker_changed
         ):
-            raise LaunchError(
-                "The saved profile or routing changed. Start the gateway with claudex serve "
-                "--profile PROFILE, then run claudex configure or claudex desktop again."
+            transition = any(
+                expected_binding
+                in (
+                    _gateway_binding(binding, prior, selected_effort),
+                    _gateway_binding(binding, prior, selected_effort, unversioned=True),
+                )
+                for prior in prior_launches
             )
+            if (
+                not transition
+                or expected_snapshot is None
+                or expected_snapshot.binding != expected_binding
+            ):
+                raise LaunchError(
+                    "The saved profile or routing changed. Start the gateway with claudex serve "
+                    "--profile PROFILE, then run claudex configure or claudex desktop again."
+                )
         persistence = _PersistentGateway(
             store=GatewaySettingsStore(state_dir),
             binding=fingerprint,
@@ -347,9 +442,14 @@ async def serve_gateway(
             reuse_only=expected_binding is not None,
             previous_binding=(
                 expected_binding
-                if expected_binding is not None and expected_binding != fingerprint
+                if expected_binding is not None
+                and expected_binding != fingerprint
+                and not transition
                 else None
             ),
+            predecessor=expected_snapshot if transition else None,
+            resume_snapshot=expected_snapshot,
+            claude_config_dir=claude_config_dir,
         )
     elif any(option is not None for option in (state_dir, binding, restart, expected_binding)):
         raise LaunchError("Saved gateway settings require a state directory and profile binding.")

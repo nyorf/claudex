@@ -10,8 +10,24 @@ routes:
     default_effort: medium
     efforts: {low: low, medium: medium, high: high, xhigh: xhigh, max: max}
   claudex-fable:
-    label: GPT-6.2 Astra
-    aliases: [gpt-6.2-astra, fable, claude-fable-5-2]
+    label: GPT-6.3 Astra
+    aliases: [fable, claude-fable-5-2]
+    model: gpt-6.3-astra
+    context_window: 272000
+    claude_default_effort: medium
+    default_effort: medium
+    efforts: {low: low, medium: medium, high: high, xhigh: xhigh, max: max}
+  claudex-astra-6-3:
+    label: GPT-6.3 Astra, pinned
+    aliases: [gpt-6.3-astra]
+    model: gpt-6.3-astra
+    context_window: 272000
+    claude_default_effort: medium
+    default_effort: medium
+    efforts: {low: low, medium: medium, high: high, xhigh: xhigh, max: max}
+  claudex-astra-6-2:
+    label: GPT-6.2 Astra, pinned
+    aliases: [gpt-6.2-astra]
     model: gpt-6.2-astra
     context_window: 272000
     claude_default_effort: medium

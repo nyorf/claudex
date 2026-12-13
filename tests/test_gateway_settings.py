@@ -5,6 +5,8 @@ import socket
 import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,8 @@ import httpx2
 import pytest
 
 from claudex.config.launch import plan_launch
-from claudex.config.models import load_model_map
+from claudex.config.models import load_historical_model_map, load_model_map
+from claudex.config.saved_models import historical_launches
 from claudex.infrastructure import gateway_settings
 from claudex.infrastructure.catalog import CatalogModel
 from claudex.infrastructure.gateway_settings import (
@@ -20,9 +23,10 @@ from claudex.infrastructure.gateway_settings import (
     GatewaySettingsError,
     GatewaySettingsStore,
     configure_claude,
+    refresh_managed_claude,
     unconfigure_claude,
 )
-from claudex.main import _gateway_binding, serve_gateway
+from claudex.main import LaunchError, _gateway_binding, serve_gateway
 
 
 def _settings(port: int, token: str) -> dict[str, Any]:
@@ -69,6 +73,209 @@ def test_binding_change_invalidates_old_credential_and_published_settings(tmp_pa
         store.publish(8765, "registration-b", second, _settings(8765, first))
     store.publish(8765, "registration-b", second, _settings(8765, second))
     assert store.load(8765, "registration-a") not in (first, second)
+
+
+def test_transition_compares_and_publishes_the_complete_gateway(tmp_path: Path) -> None:
+    store = GatewaySettingsStore(tmp_path)
+    old_binding, new_binding = "a" * 64, "b" * 64
+    old_token = store.load(8765, old_binding)
+    old_settings = _settings(8765, old_token)
+    store.publish(8765, old_binding, old_token, old_settings)
+    original = store.snapshot(8765)
+    new_token = "n" * 45
+    with pytest.raises(GatewaySettingsError, match="no longer matches"):
+        store.publish(
+            8765,
+            new_binding,
+            new_token,
+            _settings(8765, new_token),
+            predecessor=(old_binding, old_token + "x"),
+            predecessor_settings=old_settings,
+        )
+    assert store.snapshot(8765).settings == old_settings
+    updated_launch = GatewayLaunch("work", "claudex-opus", "high", tmp_path / "map.yaml", True)
+    store.publish(8765, old_binding, old_token, old_settings, updated_launch)
+    with pytest.raises(GatewaySettingsError, match="no longer matches"):
+        store.publish(
+            8765,
+            new_binding,
+            new_token,
+            _settings(8765, new_token),
+            predecessor=(old_binding, old_token),
+            predecessor_settings=old_settings,
+            predecessor_snapshot=original,
+        )
+    store.publish(
+        8765,
+        new_binding,
+        new_token,
+        _settings(8765, new_token),
+        predecessor=(old_binding, old_token),
+        predecessor_settings=old_settings,
+    )
+    snapshot = store.snapshot(8765)
+    assert snapshot.binding == new_binding
+    assert snapshot.predecessor == (old_binding, sha256(old_token.encode()).hexdigest())
+    with pytest.raises(GatewaySettingsError, match="no longer matches"):
+        store.publish(
+            8765,
+            new_binding,
+            "r" * 45,
+            _settings(8765, "r" * 45),
+            predecessor=(old_binding, old_token),
+            predecessor_settings=old_settings,
+        )
+
+
+@pytest.mark.parametrize(
+    ("refresh_fails", "checker_only"), [(False, False), (True, False), (False, True)]
+)
+async def test_saved_transition_rotates_credential_through_normal_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    refresh_fails: bool,
+    checker_only: bool,
+) -> None:
+    model_map = load_model_map(tmp_path / "missing.yaml")
+    catalog = {r.model: CatalogModel(r.model, 872_000) for r in model_map.routes.values()}
+    if checker_only:
+        catalog = {model: catalog[model] for model in ("gpt-6.2-sol", "gpt-6-luna")}
+    current = plan_launch(model_map, None, catalog)
+    if checker_only:
+        previous = plan_launch(load_historical_model_map("1.0.7"), None, catalog)
+    else:
+        routes = dict(current.routes)
+        routes[current.model] = replace(routes[current.model], label="Previous model")
+        previous = replace(current, routes=routes)
+    binding = _gateway_binding("registration", previous, "high", unversioned=True)
+    assert (binding == _gateway_binding("registration", current, "high", unversioned=True)) == (
+        checker_only
+    )
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    store = GatewaySettingsStore(tmp_path)
+    token = store.load(port, binding)
+    old_settings = previous.persistent_settings(
+        f"http://127.0.0.1:{port}", token, "high", environ={}
+    )
+    store.publish(port, binding, token, old_settings)
+    predecessor = store.snapshot(port)
+    candidates = (
+        historical_launches(current.model, "personal", old_settings, current_default=model_map)
+        if checker_only
+        else (previous,)
+    )
+    config = tmp_path / "claude"
+    configure_claude(config, old_settings)
+    if refresh_fails:
+
+        def fail_refresh(*_args: object) -> bool:
+            raise GatewaySettingsError("synthetic private detail")
+
+        monkeypatch.setattr("claudex.main.refresh_managed_claude", fail_refresh)
+
+    class Provider:
+        async def access_token(self, *, refresh_if: str | None = None) -> str:
+            return "synthetic"
+
+    async def verify_running(*_args: object) -> int:
+        snapshot = store.snapshot(port)
+        new_token = snapshot.settings["env"]["ANTHROPIC_AUTH_TOKEN"]
+        assert new_token != token
+        client_env = _read(config / "settings.json")["env"]
+        assert client_env["ANTHROPIC_AUTH_TOKEN"] == (token if refresh_fails else new_token)
+        if checker_only:
+            assert client_env["CLAUDE_CODE_AUTO_MODE_MODEL"] == "claudex-haiku"
+        async with httpx2.AsyncClient(trust_env=False) as client:
+            old = await client.get(
+                f"http://127.0.0.1:{port}/v1/models", headers={"x-api-key": token}
+            )
+            new = await client.get(
+                f"http://127.0.0.1:{port}/v1/models", headers={"x-api-key": new_token}
+            )
+        assert old.status_code == 401
+        assert new.status_code == 200
+        return 0
+
+    monkeypatch.setattr("claudex.main._wait_for_stop", verify_running)
+    async with httpx2.AsyncClient() as client:
+        with pytest.raises(LaunchError, match="profile or routing changed"):
+            await serve_gateway(
+                client,
+                Provider(),
+                current,
+                "high",
+                port=port,
+                state_dir=tmp_path,
+                binding="different-registration",
+                expected_binding=binding,
+                expected_snapshot=predecessor,
+                prior_launches=candidates,
+            )
+        assert (
+            await serve_gateway(
+                client,
+                Provider(),
+                current,
+                "high",
+                port=port,
+                state_dir=tmp_path,
+                binding="registration",
+                expected_binding=binding,
+                expected_snapshot=predecessor,
+                prior_launches=candidates,
+                claude_config_dir=config,
+            )
+            == 0
+        )
+    error = capsys.readouterr().err
+    assert ("run claudex configure again" in error) is refresh_fails
+    assert "synthetic private detail" not in error
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_managed_refresh_preserves_user_fields_and_detects_conflicts(
+    tmp_path: Path, conflict: bool
+) -> None:
+    old_token = "o" * 45
+    old = _settings(8765, old_token)
+    new = _settings(8765, "n" * 45)
+    configure_claude(tmp_path, old)
+    path = tmp_path / "settings.json"
+    current = _read(path)
+    current["userSetting"] = True
+    if conflict:
+        current["modelSettings"]["claudex-opus"]["effortLevel"] = "low"
+    path.write_text(json.dumps(current))
+    if conflict:
+        with pytest.raises(GatewaySettingsError, match="modelSettings.claudex-opus.effortLevel"):
+            refresh_managed_claude(tmp_path, sha256(old_token.encode()).hexdigest(), new)
+    else:
+        assert refresh_managed_claude(tmp_path, sha256(old_token.encode()).hexdigest(), new)
+    result = _read(path)
+    assert result["userSetting"] is True
+    assert result["env"]["ANTHROPIC_AUTH_TOKEN"] == (old_token if conflict else "n" * 45)
+    if not conflict:
+        assert unconfigure_claude(tmp_path)
+        assert _read(path) == {"userSetting": True}
+
+
+def test_managed_refresh_ignores_malformed_settings_without_ownership(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text("{invalid")
+    settings = _settings(8765, "n" * 45)
+    assert not refresh_managed_claude(tmp_path, "0" * 64, settings)
+    assert path.read_text() == "{invalid"
+
+
+def test_managed_refresh_ignores_malformed_settings_with_unrelated_journal(tmp_path: Path) -> None:
+    configure_claude(tmp_path, _settings(8765, "o" * 45))
+    path = tmp_path / "settings.json"
+    path.write_text("{invalid")
+    assert not refresh_managed_claude(tmp_path, "0" * 64, _settings(8765, "n" * 45))
+    assert path.read_text() == "{invalid"
 
 
 def test_same_binding_loads_are_serialized(tmp_path: Path) -> None:

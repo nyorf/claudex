@@ -333,6 +333,11 @@ def _context(
     return override, "profile override"
 
 
+def bundled_fable_fallback(model_map: ModelMap) -> ModelRoute:
+    fallback = model_map.routes["claudex-astra-6-2"]
+    return replace(fallback, label="GPT-6.2 Astra (gpt-6.2-astra)")
+
+
 def plan_launch(
     model_map: ModelMap,
     name: str | None,
@@ -340,6 +345,10 @@ def plan_launch(
     *,
     profile: str | None = None,
 ) -> Launch:
+    if model_map.follows_bundled and "gpt-6.3-astra" not in catalog:
+        routes = dict(model_map.routes)
+        routes["claudex-fable"] = bundled_fable_fallback(model_map)
+        model_map = replace(model_map, routes=routes)
     selected = model_map.resolve(name)
     route = model_map.routes[selected]
     if route.model not in catalog:
@@ -386,4 +395,12 @@ def plan_launch(
         if target in routes and model_family(alias) not in missing_families
     }
     families = {family: target for family, target in model_map.families.items() if target in routes}
-    return Launch(selected, routes, window, source, aliases, families, model_map.auto_mode_model)
+    return Launch(
+        selected,
+        routes,
+        window,
+        source,
+        aliases,
+        families,
+        model_map.auto_mode_model,
+    )

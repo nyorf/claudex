@@ -3,6 +3,7 @@ import asyncio
 import os
 import re
 import sys
+from contextlib import suppress
 from hashlib import sha256
 from hmac import compare_digest
 from importlib.metadata import distribution, version
@@ -13,9 +14,16 @@ import httpx2
 from pydantic import ValidationError
 
 from claudex.config.launch import plan_launch
-from claudex.config.models import ModelConfigError, default_models_yaml, load_model_map
+from claudex.config.models import (
+    ModelConfigError,
+    default_models_yaml,
+    load_model_map,
+    rebase_model_map,
+)
+from claudex.config.saved_models import historical_launches
 from claudex.config.settings import Settings
 from claudex.domain.accounts import AccountError, ReauthenticationRequiredError, TokenProvider
+from claudex.domain.models import resolve_route
 from claudex.infrastructure.catalog import CatalogError, CatalogModel, fetch_catalog
 from claudex.infrastructure.desktop import (
     DesktopProfileSetupError,
@@ -29,10 +37,12 @@ from claudex.infrastructure.gateway_settings import (
     GatewaySettingsStore,
     GatewaySnapshot,
     configure_claude,
+    refresh_managed_claude,
     unconfigure_claude,
 )
 from claudex.infrastructure.terminal import launch_native, launch_terminal
 from claudex.infrastructure.update import UpdateError, update_installation
+from claudex.infrastructure.update_check import notify_update
 from claudex.main import DEFAULT_PORT, LaunchError, run_claude, serve_gateway, trace_capture
 from claudex.observability.logging import configure_logging
 from claudex.observability.openai_trace import TraceSetupError, TraceSink
@@ -42,6 +52,7 @@ _USAGE = "https://chatgpt.com/settings/usage"
 _REPOSITORY = "https://github.com/nyorf/claudex"
 _DESKTOP_HELPER = "_desktop-credential"
 _FINGERPRINT = re.compile(r"[a-f0-9]{64}\Z")
+_NATIVE_INFORMATION = (["--help"], ["-h"], ["--version"], ["-v"])
 
 
 def _port(value: str) -> int:
@@ -104,6 +115,11 @@ def _parser() -> argparse.ArgumentParser:
     formats = models.add_mutually_exclusive_group()
     formats.add_argument("--example", action="store_true", help="Print the bundled YAML map")
     formats.add_argument("--available", action="store_true", help="Query the selected account")
+    formats.add_argument(
+        "--rebase-defaults",
+        metavar="VERSION",
+        help="Preview your model map rebased from a shipped version",
+    )
     models.add_argument("--profile", help="Use this profile for the catalog request")
     models.add_argument("--map", type=Path, dest="model_map", help="Read this YAML model map")
     _saved_port_option(models, default=None)
@@ -264,13 +280,22 @@ async def _check_live_login(settings: Settings, profile: str) -> None:
         await _require_login(accounts, profile, interactive=True)
 
 
-def _check_live_options(args: argparse.Namespace, recipe: GatewayLaunch) -> None:
+def _check_live_options(args: argparse.Namespace, snapshot: GatewaySnapshot) -> None:
+    recipe = snapshot.launch
+    assert recipe is not None
     same = args.profile in (None, recipe.profile) and args.effort in (None, recipe.effort)
     if args.model_map is not None:
-        same = same and args.model_map.absolute() == recipe.model_map
+        same = same and recipe.require_model_map and args.model_map.absolute() == recipe.model_map
     if args.model is not None:
-        model_map = load_model_map(recipe.model_map, required=recipe.require_model_map)
-        same = same and model_map.resolve(args.model) == recipe.model
+        routes = dict.fromkeys(
+            name
+            for name in snapshot.settings.get("availableModels", [recipe.model])
+            if name.startswith("claudex-")
+        )
+        selected = resolve_route(
+            args.model, routes, snapshot.route_aliases or {}, snapshot.route_families or {}
+        )
+        same = same and selected == recipe.model
     if not same:
         raise GatewaySettingsError(
             f"The proxy uses different launch options. Run claudex stop --port {args.port} first."
@@ -306,9 +331,10 @@ def _acquire_proxy(args: argparse.Namespace, settings: Settings) -> GatewaySnaps
         snapshot = ensure_gateway(state, port, None)
         if snapshot.launch is None:
             raise GatewaySettingsError("Restart this proxy with claudex serve to save its options.")
-        _check_live_options(args, snapshot.launch)
+        _check_live_options(args, snapshot)
         if args.command in {"cli", "desktop"}:
             asyncio.run(_check_live_login(settings, snapshot.launch.profile))
+        _refresh_managed_cli(snapshot, port)
         return snapshot
 
     _check_other_port(state, port)
@@ -333,9 +359,10 @@ def _acquire_proxy(args: argparse.Namespace, settings: Settings) -> GatewaySnaps
     snapshot = ensure_gateway(state, port, tuple(command), expected_token=expected)
     if snapshot.launch is None or snapshot.launch.profile != profile:
         raise GatewaySettingsError("A proxy for a different profile started on this port.")
-    _check_live_options(args, snapshot.launch)
+    _check_live_options(args, snapshot)
     if trace_directory is not None and not (trace_directory / "openai.jsonl").is_file():
         raise LaunchError("The proxy started without the requested OpenAI trace. Check its status.")
+    _refresh_managed_cli(snapshot, port)
     return snapshot
 
 
@@ -435,6 +462,9 @@ async def _serve_saved(
     launch = plan_launch(
         model_map, recipe.model, await _catalog(provider, client), profile=recipe.profile
     )
+    claude_config_dir = None
+    with suppress(GatewaySettingsError):
+        claude_config_dir = _claude_config_dir()
     return await serve_gateway(
         client,
         provider,
@@ -445,6 +475,15 @@ async def _serve_saved(
         state_dir=settings.state_dir,
         binding=provider.registration_id,
         expected_binding=snapshot.binding,
+        expected_snapshot=snapshot,
+        prior_launches=(
+            historical_launches(
+                recipe.model, recipe.profile, snapshot.settings, current_default=model_map
+            )
+            if model_map.follows_bundled
+            else ()
+        ),
+        claude_config_dir=claude_config_dir,
         trace_directory=trace_directory,
     )
 
@@ -514,11 +553,7 @@ def _configure(args: argparse.Namespace, settings: Settings) -> int:
         return _configure_desktop(settings.state_dir, args.port, export=args.export)
     if args.command == "configure" and args.export:
         raise GatewaySettingsError("Use --export with claudex configure desktop.")
-    override = os.environ.get("CLAUDE_CONFIG_DIR")
-    try:
-        claude_config_dir = Path(override).expanduser() if override else Path.home() / ".claude"
-    except (OSError, RuntimeError) as exc:
-        raise GatewaySettingsError("Cannot resolve the Claude Code settings directory.") from exc
+    claude_config_dir = _claude_config_dir()
     if args.command == "configure":
         gateway_settings = GatewaySettingsStore(settings.state_dir).settings(args.port)
         changed = configure_claude(claude_config_dir, gateway_settings)
@@ -529,6 +564,27 @@ def _configure(args: argparse.Namespace, settings: Settings) -> int:
             "Restored Claude Code settings." if changed else "Claude Code has no Claudex settings."
         )
     return 0
+
+
+def _claude_config_dir() -> Path:
+    override = os.environ.get("CLAUDE_CONFIG_DIR")
+    try:
+        return Path(override).expanduser().absolute() if override else Path.home() / ".claude"
+    except (OSError, RuntimeError) as exc:
+        raise GatewaySettingsError("Cannot resolve the Claude Code settings directory.") from exc
+
+
+def _refresh_managed_cli(snapshot: GatewaySnapshot, port: int) -> None:
+    if snapshot.predecessor is None:
+        return
+    try:
+        refresh_managed_claude(_claude_config_dir(), snapshot.predecessor[1], snapshot.settings)
+    except GatewaySettingsError, OSError:
+        print(
+            "Claudex could not refresh the managed Claude Code settings. "
+            f"Review them and run claudex configure --port {port}.",
+            file=sys.stderr,
+        )
 
 
 def _desktop_paths(state_dir: Path) -> tuple[Path, Path]:
@@ -738,17 +794,16 @@ def _show_license() -> int:
 
 
 def _execute(args: argparse.Namespace, settings: Settings) -> int:
-    if args.command == "cli" and args.claude_args in (
-        ["--help"],
-        ["-h"],
-        ["--version"],
-        ["-v"],
-    ):
+    if args.command == "cli" and args.claude_args in _NATIVE_INFORMATION:
         return launch_native(settings.claude_bin, args.claude_args)
     if args.command == "cli" and getattr(args, "proxy_trace_openai", None) is not None:
         return _open_traced_cli(args, settings)
     if args.command == "models" and args.example:
         print(default_models_yaml(), end="")
+        return 0
+    if args.command == "models" and args.rebase_defaults is not None:
+        path = args.model_map or settings.config_dir / "models.yaml"
+        print(rebase_model_map(path, args.rebase_defaults), end="")
         return 0
     if args.command in {None, "status", "models", "serve", "stop", "cli", "desktop"}:
         args.port = getattr(args, "port", None) or _active_port(settings.state_dir)
@@ -769,6 +824,23 @@ def _execute(args: argparse.Namespace, settings: Settings) -> int:
             return asyncio.run(_dispatch(args, settings))
 
 
+def _interactive_update(args: argparse.Namespace) -> bool:
+    if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
+        return False
+    if args.command in {"update", "license"}:
+        return False
+    if args.command == "models":
+        return not (args.example or args.available or args.rebase_defaults is not None)
+    if args.command == "configure":
+        return not args.export
+    if args.command == "cli":
+        return args.claude_args not in _NATIVE_INFORMATION and not any(
+            flag in {"-p", "--print", "--output-format"} or flag.startswith("--output-format=")
+            for flag in args.claude_args
+        )
+    return True
+
+
 def main() -> int:
     if sys.argv[1:2] == [_DESKTOP_HELPER]:
         return _desktop_credential(sys.argv[2:])
@@ -784,7 +856,10 @@ def main() -> int:
     try:
         if args.command == "license":
             return _show_license()
-        return _execute(args, Settings())
+        settings = Settings()
+        if _interactive_update(args):
+            notify_update(settings.state_dir, version("claudex"))
+        return _execute(args, settings)
     except (
         AccountError,
         CatalogError,

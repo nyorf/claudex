@@ -4,7 +4,16 @@ import httpx2
 import pytest
 
 from claudex.config.launch import plan_launch
-from claudex.config.models import ModelConfigError, ModelMap, load_model_map
+from claudex.config.models import (
+    HISTORICAL_MODEL_MAP_VERSIONS,
+    ModelConfigError,
+    ModelMap,
+    default_models_yaml,
+    historical_models_yaml,
+    load_historical_model_map,
+    load_model_map,
+    rebase_model_map,
+)
 from claudex.infrastructure.catalog import CatalogModel, fetch_catalog
 
 
@@ -162,7 +171,7 @@ def test_family_versions_use_the_primary_route_and_gpt_ids_keep_their_route(tmp_
     model_map = load_model_map(tmp_path / "models.yaml")
     assert model_map.resolve(None) == "claudex-opus"
     assert model_map.routes["claudex-opus"].model == "gpt-6.2-sol"
-    assert model_map.routes["claudex-fable"].model == "gpt-6.2-astra"
+    assert model_map.routes["claudex-fable"].model == "gpt-6.3-astra"
     for name, expected in {
         "claude-opus-5": "claudex-opus",
         "claude-3-opus-20240229": "claudex-opus",
@@ -174,7 +183,8 @@ def test_family_versions_use_the_primary_route_and_gpt_ids_keep_their_route(tmp_
         "jp.anthropic.claude-opus-5-5[1m]": "claudex-opus",
         "claude-fable-5-2": "claudex-fable",
         "gpt-6.2-sol": "claudex-opus",
-        "gpt-6.2-astra": "claudex-fable",
+        "gpt-6.2-astra": "claudex-astra-6-2",
+        "gpt-6.3-astra": "claudex-astra-6-3",
         "gpt-5.6-sol": "claudex-opus-5",
         "gpt-5.6-terra": "claudex-sonnet-4-6",
         "gpt-5.6-luna": "claudex-haiku-4-5",
@@ -193,6 +203,8 @@ def test_desktop_wire_ids_stay_unique_for_saved_route_names(tmp_path: Path) -> N
     assert launch.desktop_models == {
         "claudex-opus": "claude-opus-5-5",
         "claudex-fable": "claude-fable-5-2",
+        "claudex-astra-6-3": "claudex-astra-6-3",
+        "claudex-astra-6-2": "claudex-astra-6-2",
         "claudex-sonnet": "claude-sonnet-5-5",
         "claudex-sonnet-5": "claudex-sonnet-5",
         "claudex-haiku": "claude-haiku-5-5",
@@ -432,7 +444,7 @@ def test_bundled_models_use_supported_default_for_compaction(tmp_path: Path) -> 
     launch = plan_launch(model_map, None, catalog, profile="work")
     settings = launch.settings("http://127.0.0.1:8765", "synthetic")
 
-    assert len(launch.routes) == 8
+    assert len(launch.routes) == 10
     assert {route.context_window for route in launch.routes.values()} == {872_000}
     assert launch.context_source == "Claudex default window"
     assert settings["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "872000"
@@ -456,6 +468,7 @@ def test_launch_uses_each_models_supported_window(tmp_path: Path) -> None:
     assert {name: route.context_window for name, route in launch.routes.items()} == {
         "claudex-opus": 872_000,
         "claudex-fable": 272_000,
+        "claudex-astra-6-2": 272_000,
         "claudex-sonnet": 500_000,
         "claudex-haiku": 272_000,
     }
@@ -464,6 +477,7 @@ def test_launch_uses_each_models_supported_window(tmp_path: Path) -> None:
     } == {
         "claudex-opus": 872_000,
         "claudex-fable": 272_000,
+        "claudex-astra-6-2": 272_000,
         "claudex-sonnet": 500_000,
         "claudex-haiku": 272_000,
     }
@@ -588,3 +602,112 @@ async def test_catalog_uses_context_window_instead_of_maximum() -> None:
             "gpt-d": CatalogModel("gpt-d", None),
             "gpt-e": CatalogModel("gpt-e", None),
         }
+
+
+def test_implicit_shipped_maps_follow_current_without_rewriting(tmp_path: Path) -> None:
+    path = tmp_path / "models.yaml"
+    assert load_model_map(path).follows_bundled
+    for version in HISTORICAL_MODEL_MAP_VERSIONS:
+        source = historical_models_yaml(version)
+        path.write_text("# local formatting\n" + source, encoding="utf-8")
+        assert load_model_map(path).follows_bundled
+        assert path.read_text(encoding="utf-8") == "# local formatting\n" + source
+        old = load_model_map(path, required=True)
+        assert not old.follows_bundled
+        assert old == load_historical_model_map(version)
+
+
+def test_custom_map_and_explicit_null_remain_custom(tmp_path: Path) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text(historical_models_yaml("1.0.7") + "auto_mode_model: null\n")
+    model_map = load_model_map(path)
+    assert not model_map.follows_bundled
+    assert model_map.auto_mode_model is None
+    assert model_map.routes["claudex-fable"].model == "gpt-6.2-astra"
+    path.write_text(default_models_yaml().replace("GPT-6.3 Astra", "My Astra"))
+    assert not load_model_map(path).follows_bundled
+
+
+@pytest.mark.parametrize("preferred", [True, False])
+def test_fable_chooses_catalog_and_gpt_ids_remain_pinned(tmp_path: Path, preferred: bool) -> None:
+    model_map = load_model_map(tmp_path / "models.yaml")
+    catalog = {
+        "gpt-6-luna": CatalogModel("gpt-6-luna", None),
+        "gpt-6.2-astra": CatalogModel("gpt-6.2-astra", None),
+    }
+    if preferred:
+        catalog["gpt-6.3-astra"] = CatalogModel("gpt-6.3-astra", None, 872_000)
+    fable = plan_launch(model_map, "claude-fable-5-2", catalog)
+    chosen = fable.routes[fable.model]
+    assert chosen.model == ("gpt-6.3-astra" if preferred else "gpt-6.2-astra")
+    assert chosen.context_window == (872_000 if preferred else 272_000)
+    assert chosen.label == (
+        "GPT-6.3 Astra (gpt-6.3-astra)" if preferred else "GPT-6.2 Astra (gpt-6.2-astra)"
+    )
+    assert set(chosen.efforts) == {"low", "medium", "high", "xhigh", "max"}
+    options = fable.settings("http://127.0.0.1:8765", "synthetic")["modelPicker"]["options"]
+    assert {option["model"] for option in options} == set(fable.routes)
+    assert len({option["label"] for option in options}) == len(options)
+    old = plan_launch(model_map, "gpt-6.2-astra", catalog)
+    assert old.routes[old.model].model == "gpt-6.2-astra"
+    if preferred:
+        new = plan_launch(model_map, "gpt-6.3-astra", catalog)
+        assert new.routes[new.model].model == "gpt-6.3-astra"
+    else:
+        with pytest.raises(ModelConfigError, match="does not list gpt-6.3-astra"):
+            plan_launch(model_map, "gpt-6.3-astra", catalog)
+
+
+def test_custom_fable_does_not_follow_catalog_preference(tmp_path: Path) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text(historical_models_yaml("1.1.0"))
+    model_map = load_model_map(path, required=True)
+    catalog = {
+        "gpt-6-luna": CatalogModel("gpt-6-luna", None),
+        "gpt-6.2-astra": CatalogModel("gpt-6.2-astra", None),
+        "gpt-6.3-astra": CatalogModel("gpt-6.3-astra", None),
+    }
+    launch = plan_launch(model_map, "fable", catalog)
+    assert launch.routes[launch.model].model == "gpt-6.2-astra"
+
+
+def test_model_map_rebase_preserves_edits_and_rejects_conflicts(tmp_path: Path) -> None:
+    path = tmp_path / "models.yaml"
+    original = historical_models_yaml("1.0.7").replace(
+        "context_window: 500000", "context_window: 450000", 1
+    )
+    path.write_text(original)
+    preview = rebase_model_map(path, "1.0.7")
+    assert path.read_text() == original
+    path.write_text(preview)
+    rebased = load_model_map(path, required=True)
+    assert rebased.routes["claudex-opus"].context_window == 450_000
+    assert rebased.auto_mode_model == "claudex-haiku"
+    assert rebased.routes["claudex-fable"].model == "gpt-6.3-astra"
+    path.write_text(historical_models_yaml("1.0.7").replace("gpt-6.2-astra", "gpt-custom"))
+    with pytest.raises(ModelConfigError, match="rebase conflict"):
+        rebase_model_map(path, "1.0.7")
+
+
+def test_rebase_early_map_preserves_profile_override(tmp_path: Path) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        historical_models_yaml("1.0.0").replace(
+            "    context_window: 500000\n",
+            "    context_window: 500000\n    context_window_overrides: {work: 600000}\n",
+            1,
+        )
+    )
+    path.write_text(rebase_model_map(path, "1.0.0"))
+    model_map = load_model_map(path, required=True)
+    assert model_map.context_window_overrides == {"claudex-opus": {"work": 600_000}}
+    assert model_map.resolve("claude-sonnet-4-6") == "claudex-sonnet"
+
+
+def test_rebase_preserves_removed_alias_when_upstream_moves_it(tmp_path: Path) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        historical_models_yaml("1.0.0").replace("gpt-5.6-terra, claude-sonnet-4-6", "gpt-5.6-terra")
+    )
+    path.write_text(rebase_model_map(path, "1.0.0"))
+    assert "claude-sonnet-4-6" not in load_model_map(path, required=True).aliases

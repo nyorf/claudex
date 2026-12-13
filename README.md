@@ -120,6 +120,10 @@ terminal. Stop the proxy before changing its profile or routing options. `update
 release installer to fetch and install the latest published bundle. Source and Homebrew installs
 use their original installation tools to update.
 
+Interactive commands show an available stable update at most once every 24 hours. The notice
+shows `brew upgrade nyorf/claudex/claudex` for Homebrew installs and `claudex update` for
+script installs.
+
 ## Manage profiles
 
 Use `claudex login work` to add another account or workspace. Run `claudex use work` to make
@@ -139,14 +143,17 @@ when the proxy is running. `claudex models --available` lists the account catalo
 The bundled [`models.yaml`](https://github.com/nyorf/claudex/blob/master/src/claudex/config/models.yaml)
 lists each GPT target, its aliases, its fallback context window, and the GPT reasoning effort
 for each Claude effort level. The `default` and `opus` aliases select GPT-6.2 Sol.
-The `fable` alias selects GPT-6.2 Astra. Both routes default to medium effort.
+With the bundled map, the `fable` alias prefers GPT-6.3 Astra and uses GPT-6.2 Astra if the
+account catalog lacks GPT-6.3 Astra. The Opus and Fable routes default to medium effort.
 The bundled map sets `auto_mode_model: claudex-haiku` so Auto mode's safety checks
 use GPT-6 Luna across conversation models.
-Run `claudex models --example` to print the map from your installed version. Save an edited
-copy to the model-map path, or save it in the current directory and launch with
+Run `claudex models --example` to print the map from your installed version. At the default
+model-map path, unchanged copies of the current or supported older shipped maps follow the
+installed defaults on the next launch. Edited maps and files selected explicitly keep their
+configured targets. To choose a custom file for one launch, run
 `claudex cli --proxy-map ./models.yaml`.
 
-For each of the eight bundled models, Claudex uses a window of 872,000 tokens when the selected
+For each available bundled model, Claudex uses a window of 872,000 tokens when the selected
 ChatGPT account's catalog reports support. Otherwise it uses the catalog default. You can
 override the window for a model and profile in the YAML. See
 [Configuration](docs/configuration.md#model-map) for overrides and model switching.

@@ -50,8 +50,23 @@ these fields.
 Use route IDs starting with `claudex-`, such as `claudex-opus`. Put built-in Claude model IDs
 such as `claude-opus-5-5` in the `aliases` field.
 
-Saved YAML maps take precedence over the bundled map. To adopt a new bundled GPT target in a
-custom map, copy the route's `model`, `label`, and GPT-name alias from `claudex models --example`.
+Claudex uses the installed bundled map when the default path has no file or contains the
+same settings as the current bundled map or a supported older shipped map. It keeps the file
+on disk for review. A file with changed settings, or any file supplied with `--map`, is a
+custom map and keeps its configured targets. To preview the current defaults with your
+custom settings carried forward, pass the version your custom map was based on.
+
+```sh
+claudex models --rebase-defaults v1.0.7 > models.preview.yaml
+```
+
+Review the preview before replacing the custom map. If both maps changed the same setting
+in different ways, use the reported field to resolve the conflict in your map.
+
+The bundled `fable` route chooses GPT-6.3 Astra when the account lists it and GPT-6.2
+Astra when 6.3 is unavailable. Use `--model claudex-astra-6-3` or
+`--model claudex-astra-6-2` to pin a specific version. Saved selections of the bundled Fable
+route follow its catalog preference. Custom maps keep their configured Fable target.
 
 Claudex selects a context window for each mapped model from the selected ChatGPT account's
 catalog. If either the default or a valid maximum reaches 872,000 tokens, Claudex uses 872,000.
@@ -126,7 +141,9 @@ context window, model picker, and effort defaults to your Claude user settings. 
 `~/.claude/settings.json` or the file under `CLAUDE_CONFIG_DIR`. The proxy accepts the same
 local credential when restarted on the same port with the same ChatGPT registration and model
 configuration. Changing the registration or effective model configuration replaces the
-credential, so existing clients cannot use the new routes until you reconfigure.
+credential. On a verified restart of the same gateway, Claudex refreshes settings it previously
+applied if those settings remain unchanged. Otherwise, rerun `claudex configure` before using
+the new routes.
 
 Wait for Claudex to print its URL before using `claude`. Close Claude Code before running
 `configure` or `unconfigure`. Rerun `configure` after starting the proxy with a different
@@ -139,9 +156,10 @@ If it reports a conflict, restore the configured value for the named entry befor
 When an update changes a route or context window, stop the running proxy and start it with
 `claudex serve --profile PROFILE`, using your existing profile name.
 Pass your previous `--model`, `--effort`, and `--map` options if you set them.
-For plain `claude`, rerun `claudex configure` with Claude Code closed. For Desktop, quit the app
-and run `claudex desktop` to use the updated settings. Pass the same `--port` to each Claudex
-command if you use a custom port.
+Close Claude Code before restarting. Claudex refreshes unchanged settings from a previous
+`claudex configure` when it verifies the previous gateway. Rerun `claudex configure` if the
+settings were not refreshed. For Desktop, quit the app and run `claudex desktop` to use the
+updated settings. Pass the same `--port` to each Claudex command if you use a custom port.
 
 With `--effort max`, Claude Code applies max effort across the session. Each selected route
 must have a mapping for that effort.
@@ -236,10 +254,11 @@ Claudex fills the model picker with the running proxy's available routes. The Co
 helper to read the saved gateway credential. If you move Claudex or change the gateway options,
 the launcher refreshes the profile.
 
-Claudex configures Desktop's short model names `opus`, `sonnet`, `haiku`, and `fable` to use
-GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Luna, and GPT-6.2 Astra, respectively. Use these names for
-workflow agents that should follow a Claude family across versions. Desktop may substitute
-another model for a literal ID outside its list before the request reaches Claudex. When
+Claudex configures Desktop's short model names `opus`, `sonnet`, and `haiku` to use
+GPT-6.2 Sol, GPT-6.1 Terra, and GPT-6 Luna, respectively. `fable` follows the bundled Astra
+preference. Use these names for workflow agents that should follow a Claude family across
+versions. Desktop may substitute another model for a literal ID outside its list before
+the request reaches Claudex. When
 Claudex receives a versioned Claude ID, it routes the request to that family's default.
 
 Use the exact ID in this table to select a specific GPT model in a Desktop workflow.
@@ -247,7 +266,8 @@ Use the exact ID in this table to select a specific GPT model in a Desktop workf
 | GPT model | Desktop workflow `model` |
 | --- | --- |
 | GPT-6.2 Sol | `claude-opus-5-5` |
-| GPT-6.2 Astra | `claude-fable-5-2` |
+| GPT-6.3 Astra | `claudex-astra-6-3` |
+| GPT-6.2 Astra | `claudex-astra-6-2` |
 | GPT-6.1 Terra | `claude-sonnet-5-5` |
 | GPT-6 Sol | `claudex-sonnet-5` |
 | GPT-6 Luna | `claude-haiku-5-5` |
@@ -274,7 +294,7 @@ Desktop remembers a different environment, switch back to **This computer** once
 
 The launcher uses the smallest context window published by the proxy for all local Code
 sessions in that app process. The shared window must be between 100,000 and 1,000,000 tokens.
-If all eight routes use a window of 872,000 tokens, `/context` shows 872k when you switch
+If all available routes use a window of 872,000 tokens, `/context` shows 872k when you switch
 models. With auto-compaction enabled, Claude Code uses its normal reserve. Quit Desktop before
 running the launcher so the app can pick up the window.
 A regular Dock launch uses Desktop's window for gateway aliases. See

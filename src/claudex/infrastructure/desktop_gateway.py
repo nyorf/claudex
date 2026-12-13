@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from hashlib import sha256
 from pathlib import Path
 
 import httpx2
@@ -122,11 +123,11 @@ def ensure_gateway(
             )
         if command is None:
             raise GatewaySettingsError("Start the gateway with claudex serve first.")
-        return _start_gateway(state_dir, port, command, expected_token)
+        return _start_gateway(state_dir, port, command, current if expected_token else None)
 
 
 def _start_gateway(
-    state_dir: Path, port: int, command: tuple[str, ...], expected_token: str | None
+    state_dir: Path, port: int, command: tuple[str, ...], predecessor: GatewaySnapshot | None
 ) -> GatewaySnapshot:
     if not command or not Path(command[0]).is_absolute():
         raise GatewaySettingsError("Claudex needs an absolute executable to start the gateway.")
@@ -154,7 +155,7 @@ def _start_gateway(
     except OSError:
         raise GatewaySettingsError("Could not start the Claudex gateway.") from None
     try:
-        return _wait_started(process, state_dir, port, expected_token)
+        return _wait_started(process, state_dir, port, predecessor)
     except BaseException:
         if process.poll() is None:
             process.terminate()
@@ -167,7 +168,10 @@ def _start_gateway(
 
 
 def _wait_started(
-    process: subprocess.Popen[bytes], state_dir: Path, port: int, expected_token: str | None
+    process: subprocess.Popen[bytes],
+    state_dir: Path,
+    port: int,
+    predecessor: GatewaySnapshot | None,
 ) -> GatewaySnapshot:
     deadline = time.monotonic() + _START_TIMEOUT
     while time.monotonic() < deadline:
@@ -181,10 +185,12 @@ def _wait_started(
         except GatewaySettingsError:
             current = None
         if current is not None and _probe(port, _token(current)):
-            if expected_token is not None and not hmac.compare_digest(
-                _token(current), expected_token
+            if predecessor is not None and not hmac.compare_digest(
+                _token(current), _token(predecessor)
             ):
-                raise GatewaySettingsError("Gateway settings changed. Try again.")
+                expected = (predecessor.binding, sha256(_token(predecessor).encode()).hexdigest())
+                if current.predecessor != expected:
+                    raise GatewaySettingsError("Gateway settings changed. Try again.")
             return current
         time.sleep(0.2)
     raise GatewaySettingsError("The Claudex gateway did not become ready.")

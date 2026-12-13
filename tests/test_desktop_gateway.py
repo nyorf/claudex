@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -189,6 +190,39 @@ def test_saved_gateway_change_aborts_before_start(tmp_path: Path) -> None:
             ("/synthetic",),
             expected_token=published["env"]["ANTHROPIC_AUTH_TOKEN"],
         )
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_started_gateway_accepts_only_transition_linked_to_captured_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: bool
+) -> None:
+    _published(tmp_path)
+    store = GatewaySettingsStore(tmp_path)
+    previous = store.snapshot(_PORT)
+    old_token = previous.settings["env"]["ANTHROPIC_AUTH_TOKEN"]
+    new_token = "n" * 45
+    predecessor = (previous.binding, sha256(old_token.encode()).hexdigest())
+    current = previous._replace(
+        binding="a" * 64,
+        settings={
+            **previous.settings,
+            "env": {**previous.settings["env"], "ANTHROPIC_AUTH_TOKEN": new_token},
+        },
+        predecessor=predecessor if linked else ("b" * 64, predecessor[1]),
+    )
+
+    class Process:
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(desktop_gateway, "_snapshot", lambda *_: current)
+    monkeypatch.setattr(desktop_gateway, "_probe", lambda *_: True)
+    process: Any = Process()
+    if linked:
+        assert desktop_gateway._wait_started(process, tmp_path, _PORT, previous) == current
+    else:
+        with pytest.raises(GatewaySettingsError, match="settings changed"):
+            desktop_gateway._wait_started(process, tmp_path, _PORT, previous)
 
 
 def test_managed_gateway_reports_state_and_reuses_a_matching_process(

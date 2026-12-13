@@ -16,6 +16,7 @@ The proxy listens on the local computer.
 Run
 .Nm
 without a command to show the proxy status and default profile.
+Interactive commands show an available stable update at most once every 24 hours.
 .Sh COMMANDS
 .Bl -tag -width Ds
 .It Cm cli Op Ar claude-arguments
@@ -61,6 +62,8 @@ Show model routes and context windows.
 queries the account catalog and
 .Fl -example
 prints the bundled model map.
+.Fl -rebase-defaults Ar version
+prints a preview of a custom map rebased onto the current defaults.
 .It Cm configure Op Cm desktop Op Fl -port Ar port
 Configure plain Claude Code or Claude Desktop for the proxy.
 .It Cm unconfigure
