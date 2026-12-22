@@ -99,6 +99,7 @@ def test_fresh_desktop_profile_is_activated_and_idempotent(
         "inferenceCredentialHelper": str(helper),
         "inferenceGatewayBaseUrl": "http://127.0.0.1:8765",
         "modelDiscoveryEnabled": True,
+        "toolSearchEnabled": False,
         "defaultModelEffort": "high",
     }
     script = helper.read_text()
@@ -326,11 +327,87 @@ def test_export_skips_the_app_and_only_writes_private_state(
     assert isinstance(output, Path)
     exported = _json(output)
     assert exported["defaultModelEffort"] == "max"
+    assert exported["toolSearchEnabled"] is False
     assert _BEARER not in output.read_text()
     assert Path(exported["inferenceCredentialHelper"]).parent == output.parent
     assert stat.S_IMODE(output.stat().st_mode) == 0o600
     assert _configure(tmp_path, export=True) == output
     assert not (tmp_path / "Library").exists()
+
+
+def test_desktop_cli_migrates_tool_search_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    settings = _gateway_settings()
+    assert desktop.configure_desktop(tmp_path, state, 8765, settings, _INSTALLED_COMMAND)
+    root = _support(tmp_path) / "Claude-3p"
+    path = root / "configLibrary" / f"{desktop._PROFILE_ID}.json"
+    profile = _json(path)
+    del profile["toolSearchEnabled"]
+    profile["localPreferences"] = {"keep": True}
+    path.write_text(json.dumps(profile))
+    other = root / "configLibrary" / f"{_OTHER_ID}.json"
+    other.write_text('{"keep":true}')
+    opened: list[int] = []
+    snapshot = GatewaySnapshot(settings, "binding", None)
+    monkeypatch.setattr(cli, "_desktop_paths", lambda _: (tmp_path, state))
+    monkeypatch.setattr(cli, "_acquire_proxy", lambda *_: snapshot)
+    monkeypatch.setattr(desktop, "_open_desktop", opened.append)
+    monkeypatch.setattr(sys, "argv", ["claudex", "desktop"])
+
+    assert cli.main() == 0
+    assert _json(path) == {**profile, "toolSearchEnabled": False}
+    assert other.read_text() == '{"keep":true}'
+    files = {item: item.stat().st_mtime_ns for item in tmp_path.rglob("*")}
+    assert cli.main() == 0
+    assert {item: item.stat().st_mtime_ns for item in tmp_path.rglob("*")} == files
+    assert opened == [872_000, 872_000]
+
+
+@pytest.mark.parametrize("value", [True, None, "missing"])
+def test_desktop_cli_preserves_conflicts_and_running_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: object
+) -> None:
+    state = tmp_path / "state"
+    settings = _gateway_settings()
+    assert desktop.configure_desktop(tmp_path, state, 8765, settings, _INSTALLED_COMMAND)
+    path = _support(tmp_path) / "Claude-3p" / "configLibrary" / f"{desktop._PROFILE_ID}.json"
+    profile = _json(path)
+    if value == "missing":
+        del profile["toolSearchEnabled"]
+        monkeypatch.setattr(desktop, "_desktop_running", lambda: True)
+    else:
+        profile["toolSearchEnabled"] = value
+    path.write_text(json.dumps(profile))
+    files = {item: item.read_bytes() for item in tmp_path.rglob("*") if item.is_file()}
+    snapshot = GatewaySnapshot(settings, "binding", None)
+    monkeypatch.setattr(cli, "_desktop_paths", lambda _: (tmp_path, state))
+    monkeypatch.setattr(cli, "_acquire_proxy", lambda *_: snapshot)
+    monkeypatch.setattr(desktop, "_open_desktop", lambda _: pytest.fail("Unexpected launch"))
+    monkeypatch.setattr(sys, "argv", ["claudex", "desktop"])
+
+    assert cli.main() == 1
+    assert {item: item.read_bytes() for item in tmp_path.rglob("*") if item.is_file()} == files
+
+
+@pytest.mark.parametrize("value", [True, None, 0, "false", {}, []])
+def test_desktop_refuses_custom_tool_search_without_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: object
+) -> None:
+    state = tmp_path / "state with spaces"
+    assert _configure(tmp_path)
+    path = _support(tmp_path) / "Claude-3p" / "configLibrary" / f"{desktop._PROFILE_ID}.json"
+    profile = _json(path)
+    profile["toolSearchEnabled"] = value
+    path.write_text(json.dumps(profile))
+    files = {item: item.read_bytes() for item in tmp_path.rglob("*") if item.is_file()}
+    monkeypatch.setattr(desktop, "_open_desktop", lambda _: pytest.fail("Unexpected launch"))
+    with pytest.raises(GatewaySettingsError, match="conflicting custom settings"):
+        desktop.launch_desktop(tmp_path, state, 8765, _gateway_settings())
+    with pytest.raises(GatewaySettingsError, match="conflicting custom settings"):
+        _configure(tmp_path)
+    assert {item: item.read_bytes() for item in tmp_path.rglob("*") if item.is_file()} == files
 
 
 @pytest.mark.parametrize(("fields", "expected"), [({"effortLevel": "low"}, "low"), ({}, "max")])

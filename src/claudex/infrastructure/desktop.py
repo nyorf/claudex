@@ -85,6 +85,7 @@ def configure_desktop(
             "inferenceCredentialHelper": str(helper),
             "inferenceGatewayBaseUrl": url,
             "modelDiscoveryEnabled": True,
+            "toolSearchEnabled": False,
             "defaultModelEffort": effort,
         }
         if effort_levels is not None:
@@ -304,6 +305,8 @@ def _check_active_profile(
     _check_model_ownership(root, profile)
     owned_classifier = _check_classifier_ownership(root, profile)
     _merge_profile(profile, profile)
+    if "toolSearchEnabled" not in profile:
+        raise DesktopProfileSetupError(unavailable)
     if classifier is not None and (
         profile.get("autoModeClassifierModel") != classifier
         or profile.get("inferenceGatewayAutoModeServerChecks") is not False
@@ -677,6 +680,9 @@ def _merge_profile(current: Settings | None, profile: Settings) -> Settings:
     conflicts = any(
         key in _PROFILE_CONFLICTS or key.startswith(("inferenceGatewayOidc", "inferenceIdp"))
         for key in current
+    )
+    conflicts = conflicts or (
+        "toolSearchEnabled" in current and current["toolSearchEnabled"] is not False
     )
     if "inferenceCustomHeaders" in current:
         conflicts = conflicts or any(
