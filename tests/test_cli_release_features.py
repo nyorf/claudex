@@ -1,4 +1,5 @@
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,26 @@ def test_historical_launch_uses_the_served_windows_and_route_subset() -> None:
     assert launch in historical_launches(launch.model, "personal", published)
     published["modelPicker"]["options"][0]["label"] = "Unrecognized route label"
     assert historical_launches(launch.model, "personal", published) == ()
+
+
+@pytest.mark.parametrize("preferred", [True, False])
+@pytest.mark.parametrize("selection", ["fable", "gpt-6.2-astra"])
+def test_v120_saved_launch_recognizes_both_bundled_fable_targets(
+    preferred: bool, selection: str
+) -> None:
+    baseline = replace(load_historical_model_map("1.2.0"), follows_bundled=True)
+    catalog = {
+        "gpt-6.2-sol": CatalogModel("gpt-6.2-sol", 500_000, 872_000),
+        "gpt-6.2-astra": CatalogModel("gpt-6.2-astra", 272_000, 872_000),
+        "gpt-6-luna": CatalogModel("gpt-6-luna", 272_000, 872_000),
+    }
+    if preferred:
+        catalog["gpt-6.3-astra"] = CatalogModel("gpt-6.3-astra", 272_000, 872_000)
+    old = plan_launch(baseline, selection, catalog, profile="personal")
+    published = old.persistent_settings("http://127.0.0.1:8765", "test-bearer", "high", environ={})
+    assert old in historical_launches(old.model, "personal", published)
+    published["modelPicker"]["options"][0]["label"] = "Unrecognized route label"
+    assert historical_launches(old.model, "personal", published) == ()
 
 
 @pytest.mark.parametrize("selection", ("fable", "gpt-6.2-astra"))

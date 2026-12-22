@@ -173,6 +173,8 @@ def test_family_versions_use_the_primary_route_and_gpt_ids_keep_their_route(tmp_
     assert model_map.routes["claudex-opus"].model == "gpt-6.2-sol"
     assert model_map.routes["claudex-fable"].model == "gpt-6.3-astra"
     for name, expected in {
+        "claude-opus-5-6": "claudex-opus",
+        "claude-sonnet-5-6": "claudex-sonnet",
         "claude-opus-5": "claudex-opus",
         "claude-3-opus-20240229": "claudex-opus",
         "claude-sonnet-4-6": "claudex-sonnet",
@@ -615,6 +617,30 @@ def test_implicit_shipped_maps_follow_current_without_rewriting(tmp_path: Path) 
         old = load_model_map(path, required=True)
         assert not old.follows_bundled
         assert old == load_historical_model_map(version)
+
+
+def test_new_full_ids_use_each_route_context_window(tmp_path: Path) -> None:
+    model_map = load_model_map(tmp_path / "models.yaml")
+    catalog = {
+        "gpt-6.2-sol": CatalogModel("gpt-6.2-sol", 500_000, 872_000),
+        "gpt-6.1-terra": CatalogModel("gpt-6.1-terra", 500_000, 500_000),
+        "gpt-6-luna": CatalogModel("gpt-6-luna", 272_000),
+    }
+    launch = plan_launch(model_map, "claude-opus-5-6", catalog)
+    settings = launch.settings("http://127.0.0.1:8765", "synthetic")
+    assert settings["modelSettings"]["claude-opus-5-6"]["autoCompactWindow"] == 872_000
+    assert settings["modelSettings"]["claude-sonnet-5-6"]["autoCompactWindow"] == 500_000
+    assert plan_launch(model_map, "claude-sonnet-5-6", catalog).model == "claudex-sonnet"
+
+
+def test_v120_map_rebase_preserves_unrelated_edits(tmp_path: Path) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text(historical_models_yaml("1.2.0").replace("GPT-6.2 Sol", "My Sol"))
+    preview = rebase_model_map(path, "1.2.0")
+    assert "My Sol" in preview
+    assert "claude-opus-5-6" in preview
+    assert "claude-sonnet-5-6" in preview
+    assert "claude-opus-5-6" not in path.read_text()
 
 
 def test_custom_map_and_explicit_null_remain_custom(tmp_path: Path) -> None:

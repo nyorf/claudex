@@ -17,7 +17,7 @@ _ProfileName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,47}$")]
 _ClaudeEffort = Literal["low", "medium", "high", "xhigh", "max"]
 _GptEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 _Window = Annotated[int, Field(ge=1, le=2_000_000, strict=True)]
-HISTORICAL_MODEL_MAP_VERSIONS = (*(f"1.0.{patch}" for patch in range(13)), "1.1.0")
+HISTORICAL_MODEL_MAP_VERSIONS = (*(f"1.0.{patch}" for patch in range(13)), "1.1.0", "1.2.0")
 
 
 class ModelConfigError(Exception):
@@ -111,6 +111,8 @@ def historical_models_yaml(version: str) -> str:
         resource = "models-v1.0.7.yaml"
     elif version == "1.1.0":
         resource = "models-v1.1.0.yaml"
+    elif version == "1.2.0":
+        resource = "models-v1.2.0.yaml"
     else:
         raise ModelConfigError("No bundled model map is available for that version.")
     return files(__package__).joinpath(resource).read_text(encoding="utf-8")
@@ -181,7 +183,7 @@ def load_model_map(path: Path, *, required: bool = False) -> ModelMap:
     if not required:
         known = [
             default_models_yaml(),
-            *(historical_models_yaml(v) for v in ("1.0.0", "1.0.5", "1.0.7", "1.1.0")),
+            *(historical_models_yaml(v) for v in ("1.0.0", "1.0.5", "1.0.7", "1.1.0", "1.2.0")),
         ]
         if _canonical(data) in {_canonical(_parse_yaml(item)) for item in known}:
             return _build_map(_parse_yaml(default_models_yaml()), follows_bundled=True)

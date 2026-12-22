@@ -1,6 +1,6 @@
 [project]
 name = "claudex"
-version = "1.2.0"
+version = "1.2.1"
 description = "Run Claude Code with inference from your ChatGPT plan"
 readme = "README.md"
 license = "Apache-2.0"

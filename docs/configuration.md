@@ -48,7 +48,7 @@ these fields.
 | `default_effort` | GPT reasoning effort when Claude omits effort |
 
 Use route IDs starting with `claudex-`, such as `claudex-opus`. Put built-in Claude model IDs
-such as `claude-opus-5-5` in the `aliases` field.
+such as `claude-opus-5-6` in the `aliases` field.
 
 Claudex uses the installed bundled map when the default path has no file or contains the
 same settings as the current bundled map or a supported older shipped map. It keeps the file
@@ -57,7 +57,7 @@ custom map and keeps its configured targets. To preview the current defaults wit
 custom settings carried forward, pass the version your custom map was based on.
 
 ```sh
-claudex models --rebase-defaults v1.0.7 > models.preview.yaml
+claudex models --rebase-defaults v1.2.0 > models.preview.yaml
 ```
 
 Review the preview before replacing the custom map. If both maps changed the same setting
@@ -99,6 +99,9 @@ For `opus`, `sonnet`, `haiku`, and `fable`, the launcher uses the corresponding
 Use `claudex cli --model claude-fable-5-2` to start a session with the mapped model and context
 window. The launcher resolves the full Claude ID to its mapped route before Claude Code opens.
 `/context` and automatic compaction follow that route's window.
+The bundled `claude-opus-5-6` and `claude-sonnet-5-6` aliases use the GPT-6.2 Sol and GPT-6.1
+Terra routes, respectively. Use Claude Code 2.1.354 or later to select these native IDs directly
+in the CLI. [Claude Code model configuration](https://code.claude.com/docs/en/model-config#model-aliases).
 
 You can also use full IDs in a CLI workflow's `model` field or with
 `claude --model claude-fable-5-2` through the configured gateway. For older IDs with the

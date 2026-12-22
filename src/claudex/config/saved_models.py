@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Any
 
 from claudex.config.launch import Launch, bundled_fable_fallback, plan_launch
@@ -18,7 +19,12 @@ def historical_launches(
         return ()
     checker = settings["env"].get("CLAUDE_CODE_AUTO_MODE_MODEL")
     candidates = []
-    baselines = [load_historical_model_map(version) for version in HISTORICAL_MODEL_MAP_VERSIONS]
+    baselines = [
+        load_historical_model_map(version)
+        for version in HISTORICAL_MODEL_MAP_VERSIONS
+        if version != "1.2.0"
+    ]
+    baselines.append(replace(load_historical_model_map("1.2.0"), follows_bundled=True))
     if current_default is not None and current_default.follows_bundled:
         baselines.insert(0, current_default)
     for baseline in baselines:

@@ -128,7 +128,8 @@ def test_transition_compares_and_publishes_the_complete_gateway(tmp_path: Path) 
 
 
 @pytest.mark.parametrize(
-    ("refresh_fails", "checker_only"), [(False, False), (True, False), (False, True)]
+    ("refresh_fails", "checker_only", "v120"),
+    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
 )
 async def test_saved_transition_rotates_credential_through_normal_server(
     tmp_path: Path,
@@ -136,14 +137,19 @@ async def test_saved_transition_rotates_credential_through_normal_server(
     capsys: pytest.CaptureFixture[str],
     refresh_fails: bool,
     checker_only: bool,
+    v120: bool,
 ) -> None:
     model_map = load_model_map(tmp_path / "missing.yaml")
     catalog = {r.model: CatalogModel(r.model, 872_000) for r in model_map.routes.values()}
     if checker_only:
         catalog = {model: catalog[model] for model in ("gpt-6.2-sol", "gpt-6-luna")}
+        model_map = replace(load_historical_model_map("1.2.0"), follows_bundled=True)
     current = plan_launch(model_map, None, catalog)
     if checker_only:
         previous = plan_launch(load_historical_model_map("1.0.7"), None, catalog)
+    elif v120:
+        previous_map = replace(load_historical_model_map("1.2.0"), follows_bundled=True)
+        previous = plan_launch(previous_map, None, catalog)
     else:
         routes = dict(current.routes)
         routes[current.model] = replace(routes[current.model], label="Previous model")
@@ -164,7 +170,7 @@ async def test_saved_transition_rotates_credential_through_normal_server(
     predecessor = store.snapshot(port)
     candidates = (
         historical_launches(current.model, "personal", old_settings, current_default=model_map)
-        if checker_only
+        if checker_only or v120
         else (previous,)
     )
     config = tmp_path / "claude"

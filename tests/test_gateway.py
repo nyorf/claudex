@@ -97,6 +97,8 @@ async def test_gateway_resolves_family_versions_without_advertising_extra_routes
     }
     launch = plan_launch(model_map, None, catalog)
     expected = {
+        "claude-opus-5-6": "gpt-6.2-sol",
+        "claude-sonnet-5-6": "gpt-6.1-terra",
         "claude-opus-5": "gpt-6.2-sol",
         "claude-opus-5-5": "gpt-6.2-sol",
         "claude-3-opus-20240229": "gpt-6.2-sol",

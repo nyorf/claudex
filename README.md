@@ -143,6 +143,8 @@ when the proxy is running. `claudex models --available` lists the account catalo
 The bundled [`models.yaml`](https://github.com/nyorf/claudex/blob/master/src/claudex/config/models.yaml)
 lists each GPT target, its aliases, its fallback context window, and the GPT reasoning effort
 for each Claude effort level. The `default` and `opus` aliases select GPT-6.2 Sol.
+The full ID `claude-opus-5-6` also selects GPT-6.2 Sol. `sonnet` and
+`claude-sonnet-5-6` select GPT-6.1 Terra.
 With the bundled map, the `fable` alias prefers GPT-6.3 Astra and uses GPT-6.2 Astra if the
 account catalog lacks GPT-6.3 Astra. The Opus and Fable routes default to medium effort.
 The bundled map sets `auto_mode_model: claudex-haiku` so Auto mode's safety checks

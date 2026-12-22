@@ -3,7 +3,7 @@ auto_mode_model: claudex-haiku
 routes:
   claudex-opus:
     label: GPT-6.2 Sol
-    aliases: [gpt-6.2-sol, default, opus, claude-opus-5-5, claude-opus-5, claudex-gpt-sol]
+    aliases: [gpt-6.2-sol, default, opus, claude-opus-5-6, claude-opus-5-5, claude-opus-5, claudex-gpt-sol]
     model: gpt-6.2-sol
     context_window: 500000
     claude_default_effort: medium
@@ -35,7 +35,7 @@ routes:
     efforts: {low: low, medium: medium, high: high, xhigh: xhigh, max: max}
   claudex-sonnet:
     label: GPT-6.1 Terra
-    aliases: [gpt-6.1-terra, sonnet, claude-sonnet-5-5, claude-sonnet-5, claude-sonnet-4-6]
+    aliases: [gpt-6.1-terra, sonnet, claude-sonnet-5-6, claude-sonnet-5-5, claude-sonnet-5, claude-sonnet-4-6]
     model: gpt-6.1-terra
     context_window: 500000
     claude_default_effort: medium
