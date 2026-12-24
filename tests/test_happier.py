@@ -1,0 +1,176 @@
+import json
+import shlex
+import sys
+from hashlib import sha256
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from claudex import cli
+from claudex.config.launch import Launch
+from claudex.domain.models import ModelRoute
+from claudex.infrastructure.gateway_settings import (
+    GatewaySettingsError,
+    GatewaySettingsStore,
+    GatewaySnapshot,
+)
+from claudex.infrastructure.happier import configure_happier
+
+
+def _snapshot(token: str = "s" * 48, port: int = 8765) -> GatewaySnapshot:
+    route = ModelRoute("gpt-synthetic", "Synthetic", 872_000, {"high": "high"})
+    launch = Launch("claudex-opus", {"claudex-opus": route}, 872_000, "test")
+    settings = launch.persistent_settings(f"http://127.0.0.1:{port}", token, "high", environ={})
+    return GatewaySnapshot(settings, "binding", None)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+def test_happier_uses_private_settings_without_exposing_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snapshot = _snapshot()
+    monkeypatch.setenv("CLAUDEX_STATE_DIR", str(tmp_path / "state folder"))
+    monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", "claude")
+    monkeypatch.delenv("CLAUDEX_HAPPIER_BIN", raising=False)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "unrelated-secret")
+    monkeypatch.setenv("ANTHROPIC_OAUTH_TOKEN", "unrelated-oauth")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "unrelated-code-oauth")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.com")
+    monkeypatch.setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", "wrong")
+    monkeypatch.setattr(cli, "_acquire_proxy", lambda *_: snapshot)
+    monkeypatch.setattr(cli, "_desktop_helper_command", lambda: (sys.executable, "-m", "claudex"))
+    monkeypatch.setattr(sys, "argv", ["claudex", "happier"])
+
+    def which(binary: str) -> str:
+        return f"/test/bin/{binary}"
+
+    seen = {}
+
+    def run(command: list[str], *, env: dict[str, str], check: bool) -> SimpleNamespace:
+        seen["command"] = command
+        seen["env"] = env
+        assert check is False
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("claudex.infrastructure.happier.shutil.which", which)
+    monkeypatch.setattr("claudex.infrastructure.happier.subprocess.run", run)
+    assert cli.main() == 0
+    assert seen["command"] == ["/test/bin/happier", "claude", "--auth", "native"]
+    env = seen["env"]
+    assert "ANTHROPIC_AUTH_TOKEN" not in env
+    assert "ANTHROPIC_OAUTH_TOKEN" not in env
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8765"
+    assert "ANTHROPIC_DEFAULT_OPUS_MODEL" not in env
+    assert env["HAPPIER_CLAUDE_PATH"] == "/test/bin/claude"
+    directory = Path(env["CLAUDE_CONFIG_DIR"])
+    settings = json.loads((directory / "settings.json").read_text())
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert (directory / "settings.json").stat().st_mode & 0o777 == 0o600
+    assert settings["modelSettings"]["claudex-opus"]["autoCompactWindow"] == 872_000
+    assert settings["env"]["CLAUDE_CODE_EFFORT_LEVEL"] == "high"
+    assert "ANTHROPIC_AUTH_TOKEN" not in settings["env"]
+    assert "s" * 48 not in json.dumps(settings)
+    helper = shlex.split(settings["apiKeyHelper"])
+    assert "_desktop-credential" in helper and "--fingerprint" in helper
+    assert "--require-gateway-url" in helper
+    assert "s" * 48 not in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+def test_happier_config_detects_conflicts_and_rotated_credentials(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    first = configure_happier(state, 8765, _snapshot(), (sys.executable,))
+    assert first == configure_happier(state, 8765, _snapshot(), (sys.executable,))
+    assert first == configure_happier(state, 8765, _snapshot(), ("/other/claudex",))
+    current = json.loads((first / "settings.json").read_text())
+    assert shlex.split(current["apiKeyHelper"])[0] == "/other/claudex"
+    second = configure_happier(state, 8765, _snapshot("n" * 48), (sys.executable,))
+    assert first != second
+    settings_file = first / "settings.json"
+    settings = json.loads(settings_file.read_text())
+    settings["model"] = "edited"
+    settings_file.write_text(json.dumps(settings))
+    with pytest.raises(GatewaySettingsError, match="settings changed"):
+        configure_happier(state, 8765, _snapshot(), (sys.executable,))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+@pytest.mark.parametrize("port", [8765, 18765])
+def test_configure_happier_entry_point_pins_helper_to_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], port: int
+) -> None:
+    state = tmp_path / "state folder"
+    store = GatewaySettingsStore(state)
+    token = store.load(port, "registration")
+    snapshot = _snapshot(token, port)
+    store.publish(port, "registration", token, snapshot.settings)
+    monkeypatch.setenv("CLAUDEX_STATE_DIR", str(state))
+    monkeypatch.setattr(cli, "ensure_gateway", lambda *_: store.snapshot(port))
+    monkeypatch.setattr(cli, "_desktop_helper_command", lambda: (sys.executable, "-m", "claudex"))
+    monkeypatch.setattr(cli, "claude_path", lambda _: Path("/test/claude"))
+    monkeypatch.setattr(sys, "argv", ["claudex", "configure", "happier", "--port", str(port)])
+    assert cli.main() == 0
+    output = capsys.readouterr()
+    assert token not in output.out + output.err
+    assert f"ANTHROPIC_BASE_URL  http://127.0.0.1:{port}" in output.out
+    config = state / "happier" / f"{port}-{sha256(token.encode()).hexdigest()}"
+    assert str(config) in output.out
+    settings_path = config / "settings.json"
+    settings = json.loads(settings_path.read_text())
+    settings["theme"] = "dark"
+    settings["apiKeyHelper"] = "/old/claudex _desktop-credential"
+    settings_path.write_text(json.dumps(settings))
+    assert cli.main() == 0
+    refreshed = capsys.readouterr()
+    assert str(config) in refreshed.out
+    assert token not in refreshed.out + refreshed.err
+    settings = json.loads(settings_path.read_text())
+    assert settings["theme"] == "dark"
+    assert shlex.split(settings["apiKeyHelper"])[0] == sys.executable
+    arguments = shlex.split(settings["apiKeyHelper"])
+    helper_arguments = arguments[arguments.index("_desktop-credential") + 1 :]
+    for wrong_url in (None, "https://api.anthropic.com", f"http://127.0.0.1:{port + 1}"):
+        if wrong_url is None:
+            monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+        else:
+            monkeypatch.setenv("ANTHROPIC_BASE_URL", wrong_url)
+        assert cli._desktop_credential(helper_arguments) == 1
+        denied = capsys.readouterr()
+        assert token not in denied.out + denied.err
+        assert "claudex configure happier" in denied.err
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{port}")
+    assert cli._desktop_credential(helper_arguments) == 0
+    assert capsys.readouterr().out.strip() == token
+    assert (
+        cli._desktop_credential(
+            ["--state-dir", str(state), "--port", str(port), "--fingerprint", "0" * 64]
+        )
+        == 1
+    )
+    denied = capsys.readouterr()
+    assert token not in denied.out + denied.err
+
+
+@pytest.mark.parametrize("arguments", [["happier"], ["configure", "happier"]])
+def test_happier_rejects_unsupported_platform_before_gateway_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+) -> None:
+    monkeypatch.setenv("CLAUDEX_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "argv", ["claudex", *arguments])
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("The unsupported platform started client or gateway work")
+
+    monkeypatch.setattr(cli, "happier_path", unexpected)
+    monkeypatch.setattr(cli, "claude_path", unexpected)
+    monkeypatch.setattr(cli, "_acquire_proxy", unexpected)
+    monkeypatch.setattr(cli, "ensure_gateway", unexpected)
+    assert cli.main() == 1
+    assert "available on macOS and Linux" in capsys.readouterr().err
+    assert not (tmp_path / "state").exists()

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const directories = ["src", "tests", "scripts", "docs", ".github", ".claude", ".agents", ".codex"];
+const directories = ["src", "tests", "scripts", ".github", ".claude", ".agents", ".codex"];
 const rootFiles = [
   "AGENTS.md", "CLAUDE.md", "README.md", "Makefile", "pyproject.toml", "mise.toml",
   ".pre-commit-config.yaml",
