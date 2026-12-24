@@ -4,6 +4,8 @@ Claudex lets you run the Claude Code CLI with models available through an eligib
 or Pro plan. Claude Code manages the conversation, tools, permissions, and workspace. The
 local gateway sends model requests to OpenAI using the ChatGPT profile you select.
 
+See the [Claudex wiki](https://github.com/nyorf/claudex/wiki) for setup guides and release checks.
+
 ## Install
 
 Install [Claude Code](https://code.claude.com/docs/en/setup) separately. Claudex stores ChatGPT
@@ -60,7 +62,7 @@ Homebrew 7 or later and run `brew install --build-from-source nyorf/claudex/clau
 Both install `man claudex`.
 Use `brew upgrade` to update a Homebrew installation. Run `claudex desktop` after upgrading
 to refresh the Desktop credential helper if its path changed. See
-[release checks](docs/operations/releasing.md) for how to update the tap from a release.
+[release checks](https://github.com/nyorf/claudex/wiki/Release-checks) for how to update the tap from a release.
 
 ## Open Claude Code
 
@@ -72,8 +74,8 @@ When Claudex opens a saved profile, macOS may ask whether Claudex can access
 `org.claudex.chatgpt` in Keychain. Enter your `login` keychain password in that dialog. It
 usually matches the password you use to sign in to your Mac. Choose **Allow** for this
 request or **Always Allow** to save permission for this copy of Claudex.
-See [macOS Keychain prompt](docs/configuration.md#macos-keychain-prompt) if the prompt returns
-after an update or access fails.
+If the prompt returns after an update or access fails, see the
+[macOS Keychain instructions](https://github.com/nyorf/claudex/wiki/Configuration#macos-keychain-prompt).
 
 ```sh
 claudex cli --resume
@@ -98,11 +100,27 @@ Claudex prompts for sign-in when needed, starts or reuses the proxy, sets up the
 profile, and opens the app with the proxy's context window. In **Code**, start a session on
 **This computer** and pick a folder. Run `claudex desktop` again after a reboot.
 Choose **Effort** in the Desktop model picker for any bundled GPT route. If the control is
-missing after an update, see [Desktop setup](docs/configuration.md#claude-desktop).
+missing after an update, see
+[Desktop setup](https://github.com/nyorf/claudex/wiki/Configuration#claude-desktop).
 
 On a Desktop version where direct setup is unavailable, use `claudex configure desktop --export`.
 Import the generated file under **Developer → Configure Third-Party Inference**, apply the
 changes, and relaunch Desktop.
+
+## Open Happier
+
+On macOS or Linux, pair this computer with Happier. From your project folder, run this
+example with your saved ChatGPT profile name.
+
+```sh
+claudex happier --profile personal
+```
+
+Claudex starts or reuses the proxy and opens a Happier session with a dedicated Claude
+configuration. To start sessions from the app, save the three values from
+`claudex configure happier` in a Happier profile for Claude. Follow the
+[Happier setup guide](https://github.com/nyorf/claudex/wiki/Happier) to pair your computer
+and check the model picker.
 
 ## Manage the proxy
 
@@ -158,7 +176,7 @@ configured targets. To choose a custom file for one launch, run
 For each available bundled model, Claudex uses a window of 872,000 tokens when the selected
 ChatGPT account's catalog reports support. Otherwise it uses the catalog default. You can
 override the window for a model and profile in the YAML. See
-[Configuration](docs/configuration.md#model-map) for overrides and model switching.
+[Configuration](https://github.com/nyorf/claudex/wiki/Configuration#model-map) for overrides and model switching.
 
 The launcher prints the selected profile, GPT model, context window source, and effort.
 In Claude Code, `/model` shows the configured labels and `/context` reports the selected
@@ -176,11 +194,11 @@ features require additional provider support.
 When you select Auto mode in Claude Code, it sends separate safety checks through Claudex.
 Those requests use your ChatGPT plan, and Claude Code still decides whether a tool can run.
 Different checker models can make different permission decisions. See
-[Auto mode checker](docs/configuration.md#auto-mode-checker) to choose a route.
+[Auto mode checker](https://github.com/nyorf/claudex/wiki/Configuration#auto-mode-checker) to choose a route.
 If a check returns no usable verdict, switch to Manual with Shift+Tab to review tool actions
 yourself. See [how Claude Code handles classifier requests](https://code.claude.com/docs/en/auto-mode-classifier-billing).
 
-The [release checks](docs/operations/releasing.md) cover the CLI and Claude Desktop Code tab.
+The [release checks](https://github.com/nyorf/claudex/wiki/Release-checks) cover the CLI and Claude Desktop Code tab.
 
 ## License
 

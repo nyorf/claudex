@@ -40,6 +40,13 @@ from claudex.infrastructure.gateway_settings import (
     refresh_managed_claude,
     unconfigure_claude,
 )
+from claudex.infrastructure.happier import (
+    claude_path,
+    configure_happier,
+    happier_path,
+    launch_happier,
+    require_happier_platform,
+)
 from claudex.infrastructure.terminal import launch_native, launch_terminal
 from claudex.infrastructure.update import UpdateError, update_installation
 from claudex.infrastructure.update_check import notify_update
@@ -125,8 +132,9 @@ def _parser() -> argparse.ArgumentParser:
     _saved_port_option(models, default=None)
     commands.add_parser("cli", aliases=["run"], help="Open Claude Code through Claudex")
     desktop = commands.add_parser("desktop", help="Open Claude Desktop through Claudex")
+    happier = commands.add_parser("happier", help="Open Happier through Claudex")
     serve = commands.add_parser("serve", help="Start the proxy in the background")
-    for command in (desktop, serve):
+    for command in (desktop, happier, serve):
         _launch_options(command)
         _saved_port_option(command, default=None)
         command.add_argument("--saved", action="store_true", help="Reuse the saved proxy options")
@@ -144,7 +152,7 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("update", help="Update a bundle installed by the Claudex installer")
     configure = commands.add_parser("configure", help="Connect plain Claude Code to Claudex")
     configure.add_argument(
-        "target", choices=("desktop",), nargs="?", help="Configure the Claude Desktop Code tab"
+        "target", choices=("desktop", "happier"), nargs="?", help="Choose a client to configure"
     )
     _saved_port_option(configure)
     configure.add_argument(
@@ -254,7 +262,7 @@ async def _require_login(accounts: AccountManager, profile: str, *, interactive:
 async def _startup_options(
     args: argparse.Namespace, settings: Settings, existing: GatewayLaunch | None
 ) -> tuple[str, bool]:
-    interactive = args.command in {"cli", "desktop"}
+    interactive = args.command in {"cli", "desktop", "happier"}
     async with _client() as client:
         accounts = AccountManager(settings.state_dir, client=client)
         default, _, known = await _default_profile(accounts)
@@ -332,7 +340,7 @@ def _acquire_proxy(args: argparse.Namespace, settings: Settings) -> GatewaySnaps
         if snapshot.launch is None:
             raise GatewaySettingsError("Restart this proxy with claudex serve to save its options.")
         _check_live_options(args, snapshot)
-        if args.command in {"cli", "desktop"}:
+        if args.command in {"cli", "desktop", "happier"}:
             asyncio.run(_check_live_login(settings, snapshot.launch.profile))
         _refresh_managed_cli(snapshot, port)
         return snapshot
@@ -551,6 +559,22 @@ async def _dispatch(args: argparse.Namespace, settings: Settings) -> int:
 def _configure(args: argparse.Namespace, settings: Settings) -> int:
     if args.command == "configure" and args.target == "desktop":
         return _configure_desktop(settings.state_dir, args.port, export=args.export)
+    if args.command == "configure" and args.target == "happier":
+        require_happier_platform()
+        if args.export:
+            raise GatewaySettingsError("Use --export with claudex configure desktop.")
+        executable = claude_path(settings.claude_bin)
+        snapshot = ensure_gateway(settings.state_dir, args.port, None)
+        directory = configure_happier(
+            settings.state_dir, args.port, snapshot, _desktop_helper_command()
+        )
+        print(f"Happier Claude config  {directory}")
+        print(f"CLAUDE_CONFIG_DIR  {directory}")
+        print(f"HAPPIER_CLAUDE_PATH  {executable}")
+        print(f"ANTHROPIC_BASE_URL  {snapshot.settings['env']['ANTHROPIC_BASE_URL']}")
+        print("Set these values in a Happier profile using native auth.")
+        print(f"Happier setup guide  {_REPOSITORY}/wiki/Happier")
+        return 0
     if args.command == "configure" and args.export:
         raise GatewaySettingsError("Use --export with claudex configure desktop.")
     claude_config_dir = _claude_config_dir()
@@ -637,6 +661,17 @@ def _open_cli(args: argparse.Namespace, settings: Settings) -> int:
     if snapshot.launch is not None:
         print(f"Claudex proxy profile  {snapshot.launch.profile}", file=sys.stderr)
     return launch_terminal(settings.claude_bin, snapshot, args.claude_args)
+
+
+def _open_happier(args: argparse.Namespace, settings: Settings) -> int:
+    require_happier_platform()
+    executable = happier_path()
+    claude = claude_path(settings.claude_bin)
+    snapshot = _acquire_proxy(args, settings)
+    directory = configure_happier(
+        settings.state_dir, args.port, snapshot, _desktop_helper_command()
+    )
+    return launch_happier(directory, executable, claude, args.port)
 
 
 async def _run_traced_cli(args: argparse.Namespace, settings: Settings, trace: TraceSink) -> int:
@@ -755,8 +790,18 @@ def _desktop_credential(args: list[str]) -> int:
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--port", type=_port, required=True)
     parser.add_argument("--fingerprint", required=True)
+    parser.add_argument("--require-gateway-url", action="store_true")
     try:
         parsed = parser.parse_args(args)
+        if parsed.require_gateway_url and os.environ.get("ANTHROPIC_BASE_URL") != (
+            f"http://127.0.0.1:{parsed.port}"
+        ):
+            print(
+                "Happier gateway URL is unavailable or incorrect. Run claudex configure happier "
+                "and update the Happier profile.",
+                file=sys.stderr,
+            )
+            return 1
         token = _saved_desktop_credential(parsed.state_dir, parsed.port, parsed.fingerprint)
     except GatewaySettingsError:
         print(
@@ -805,11 +850,13 @@ def _execute(args: argparse.Namespace, settings: Settings) -> int:
         path = args.model_map or settings.config_dir / "models.yaml"
         print(rebase_model_map(path, args.rebase_defaults), end="")
         return 0
-    if args.command in {None, "status", "models", "serve", "stop", "cli", "desktop"}:
+    if args.command in {None, "status", "models", "serve", "stop", "cli", "desktop", "happier"}:
         args.port = getattr(args, "port", None) or _active_port(settings.state_dir)
     match args.command:
         case "desktop":
             return _open_desktop(args, settings)
+        case "happier":
+            return _open_happier(args, settings)
         case "cli":
             return _open_cli(args, settings)
         case "serve":
