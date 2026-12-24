@@ -573,6 +573,7 @@ def _configure(args: argparse.Namespace, settings: Settings) -> int:
         print(f"HAPPIER_CLAUDE_PATH  {executable}")
         print(f"ANTHROPIC_BASE_URL  {snapshot.settings['env']['ANTHROPIC_BASE_URL']}")
         print("Set these values in a Happier profile using native auth.")
+        print(f"Happier setup guide  {_REPOSITORY}/wiki/Happier")
         return 0
     if args.command == "configure" and args.export:
         raise GatewaySettingsError("Use --export with claudex configure desktop.")

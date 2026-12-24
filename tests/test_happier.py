@@ -115,6 +115,7 @@ def test_configure_happier_entry_point_pins_helper_to_gateway(
     output = capsys.readouterr()
     assert token not in output.out + output.err
     assert f"ANTHROPIC_BASE_URL  http://127.0.0.1:{port}" in output.out
+    assert "https://github.com/nyorf/claudex/wiki/Happier" in output.out
     config = state / "happier" / f"{port}-{sha256(token.encode()).hexdigest()}"
     assert str(config) in output.out
     settings_path = config / "settings.json"
