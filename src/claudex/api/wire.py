@@ -39,11 +39,30 @@ class MessagesRequest(BaseModel):
     container: str | Payload | None = None
 
 
+class ModelEffortTier(BaseModel):
+    supported: bool
+
+
+class ModelEffortCapabilities(BaseModel):
+    supported: bool
+    low: ModelEffortTier
+    medium: ModelEffortTier
+    high: ModelEffortTier
+    xhigh: ModelEffortTier
+    max: ModelEffortTier
+
+
+class ModelCapabilities(BaseModel):
+    effort: ModelEffortCapabilities
+
+
 class ModelInfo(BaseModel):
     type: Literal["model"] = "model"
     id: str
     display_name: str
     created_at: str = "1970-01-01T00:00:00Z"
+    max_input_tokens: int
+    capabilities: ModelCapabilities
 
 
 class ModelList(BaseModel):

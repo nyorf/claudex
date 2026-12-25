@@ -148,6 +148,47 @@ async def test_gateway_resolves_family_versions_without_advertising_extra_routes
             assert missing.status_code == 404
 
 
+async def test_model_catalog_reports_effective_context_and_claude_effort_keys() -> None:
+    routes = {
+        "first": ModelRoute(
+            "gpt-one", "First model", 872_000, {"low": "high", "xhigh": "medium", "max": "low"}
+        ),
+        "second": ModelRoute(
+            "gpt-two", "Second model", 128_000, {"medium": "xhigh", "high": "low"}
+        ),
+    }
+    async with httpx2.AsyncClient() as upstream:
+        app = create_gateway(
+            routes, client=upstream, token_provider=Tokens(), gateway_token=_GATEWAY_TOKEN
+        )
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://local"
+        ) as client:
+            assert (await client.get("/v1/models")).status_code == 401
+            response = await client.get("/v1/models", headers=_AUTH)
+
+    assert response.status_code == 200
+    result = response.json()
+    assert (result["first_id"], result["last_id"], result["has_more"]) == (
+        "first",
+        "second",
+        False,
+    )
+    for item, (alias, route) in zip(result["data"], routes.items(), strict=True):
+        assert item["id"] == alias
+        assert item["type"] == "model"
+        assert item["display_name"] == route.label
+        assert item["created_at"] == "1970-01-01T00:00:00Z"
+        assert item["max_input_tokens"] == route.context_window
+        assert item["capabilities"]["effort"] == {
+            "supported": True,
+            **{
+                level: {"supported": level in route.efforts}
+                for level in ("low", "medium", "high", "xhigh", "max")
+            },
+        }
+
+
 async def test_readiness_proves_gateway_identity_without_disclosing_the_token() -> None:
     challenge = "ab" * 32
     expected = hmac.digest(

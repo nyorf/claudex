@@ -18,7 +18,14 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
 from claudex.api.errors import ErrorResponse, gateway_error
-from claudex.api.wire import MessagesRequest, ModelInfo, ModelList
+from claudex.api.wire import (
+    MessagesRequest,
+    ModelCapabilities,
+    ModelEffortCapabilities,
+    ModelEffortTier,
+    ModelInfo,
+    ModelList,
+)
 from claudex.domain.accounts import AccountError, TokenProvider
 from claudex.domain.gateway import GatewayError, InvalidMessagesRequestError, UnknownModelError
 from claudex.domain.models import ModelRoute, resolve_route
@@ -144,7 +151,22 @@ def create_gateway(
     @router.get("/v1/models", dependencies=[Depends(authenticated)])
     async def models() -> ModelList:
         data = [
-            ModelInfo(id=alias, display_name=route.label) for alias, route in route_snapshot.items()
+            ModelInfo(
+                id=alias,
+                display_name=route.label,
+                max_input_tokens=route.context_window,
+                capabilities=ModelCapabilities(
+                    effort=ModelEffortCapabilities(
+                        supported=bool(route.efforts),
+                        low=ModelEffortTier(supported="low" in route.efforts),
+                        medium=ModelEffortTier(supported="medium" in route.efforts),
+                        high=ModelEffortTier(supported="high" in route.efforts),
+                        xhigh=ModelEffortTier(supported="xhigh" in route.efforts),
+                        max=ModelEffortTier(supported="max" in route.efforts),
+                    )
+                ),
+            )
+            for alias, route in route_snapshot.items()
         ]
         return ModelList(
             data=data,
