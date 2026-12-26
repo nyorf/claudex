@@ -1,6 +1,7 @@
 import json
 import shlex
 import sys
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,10 +19,10 @@ from claudex.infrastructure.gateway_settings import (
 from claudex.infrastructure.happier import configure_happier
 
 
-def _snapshot(token: str = "s" * 48, port: int = 8765) -> GatewaySnapshot:
-    route = ModelRoute("gpt-synthetic", "Synthetic", 872_000, {"high": "high"})
+def _snapshot(token: str = "s" * 48, port: int = 8765, effort: str = "high") -> GatewaySnapshot:
+    route = ModelRoute("gpt-synthetic", "Synthetic", 872_000, {"high": "high", "max": "max"})
     launch = Launch("claudex-opus", {"claudex-opus": route}, 872_000, "test")
-    settings = launch.persistent_settings(f"http://127.0.0.1:{port}", token, "high", environ={})
+    settings = launch.persistent_settings(f"http://127.0.0.1:{port}", token, effort, environ={})
     return GatewaySnapshot(settings, "binding", None)
 
 
@@ -30,6 +31,7 @@ def test_happier_uses_private_settings_without_exposing_token(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     snapshot = _snapshot()
+    original_settings = deepcopy(snapshot.settings)
     monkeypatch.setenv("CLAUDEX_STATE_DIR", str(tmp_path / "state folder"))
     monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", "claude")
     monkeypatch.delenv("CLAUDEX_HAPPIER_BIN", raising=False)
@@ -38,6 +40,7 @@ def test_happier_uses_private_settings_without_exposing_token(
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "unrelated-code-oauth")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.com")
     monkeypatch.setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", "wrong")
+    monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "low")
     monkeypatch.setattr(cli, "_acquire_proxy", lambda *_: snapshot)
     monkeypatch.setattr(cli, "_desktop_helper_command", lambda: (sys.executable, "-m", "claudex"))
     monkeypatch.setattr(sys, "argv", ["claudex", "happier"])
@@ -63,19 +66,51 @@ def test_happier_uses_private_settings_without_exposing_token(
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8765"
     assert "ANTHROPIC_DEFAULT_OPUS_MODEL" not in env
+    assert "CLAUDE_CODE_EFFORT_LEVEL" not in env
     assert env["HAPPIER_CLAUDE_PATH"] == "/test/bin/claude"
     directory = Path(env["CLAUDE_CONFIG_DIR"])
     settings = json.loads((directory / "settings.json").read_text())
     assert directory.stat().st_mode & 0o777 == 0o700
     assert (directory / "settings.json").stat().st_mode & 0o777 == 0o600
     assert settings["modelSettings"]["claudex-opus"]["autoCompactWindow"] == 872_000
-    assert settings["env"]["CLAUDE_CODE_EFFORT_LEVEL"] == "high"
+    assert "CLAUDE_CODE_EFFORT_LEVEL" not in settings["env"]
+    assert settings["modelSettings"]["claudex-opus"]["effortLevel"] == "high"
+    assert snapshot.settings == original_settings
     assert "ANTHROPIC_AUTH_TOKEN" not in settings["env"]
     assert "s" * 48 not in json.dumps(settings)
     helper = shlex.split(settings["apiKeyHelper"])
     assert "_desktop-credential" in helper and "--fingerprint" in helper
     assert "--require-gateway-url" in helper
     assert "s" * 48 not in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+@pytest.mark.parametrize("effort", ["high", "max"])
+def test_happier_migrates_previous_generated_effort_without_changing_other_settings(
+    tmp_path: Path, effort: str
+) -> None:
+    snapshot = _snapshot(effort=effort)
+    original_settings = deepcopy(snapshot.settings)
+    config = configure_happier(tmp_path, 8765, snapshot, (sys.executable,))
+    path = config / "settings.json"
+    expected = json.loads(path.read_text())
+    legacy = deepcopy(expected)
+    legacy["theme"] = "dark"
+    legacy["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = effort
+    path.write_text(json.dumps(legacy))
+
+    assert configure_happier(tmp_path, 8765, snapshot, (sys.executable,)) == config
+    refreshed = json.loads(path.read_text())
+    expected["theme"] = "dark"
+    assert refreshed == expected
+    assert "CLAUDE_CODE_EFFORT_LEVEL" not in refreshed["env"]
+    assert snapshot.settings == original_settings
+
+    legacy["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = "medium"
+    path.write_text(json.dumps(legacy))
+    with pytest.raises(GatewaySettingsError, match="settings changed"):
+        configure_happier(tmp_path, 8765, snapshot, (sys.executable,))
+    assert json.loads(path.read_text()) == legacy
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")

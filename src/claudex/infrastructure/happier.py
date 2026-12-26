@@ -38,7 +38,7 @@ def configure_happier(
         raise GatewaySettingsError("The Happier gateway URL is invalid. Restart the proxy.")
     token = env.pop("ANTHROPIC_AUTH_TOKEN")
     env.pop("ANTHROPIC_API_KEY", None)
-    env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
+    env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
     fingerprint = sha256(token.encode("ascii")).hexdigest()
     settings["model"] = model
     settings["apiKeyHelper"] = shlex.join(
@@ -68,6 +68,12 @@ def configure_happier(
                 settings["theme"] = existing["theme"]
             previous = deepcopy(existing)
             previous["apiKeyHelper"] = settings["apiKeyHelper"]
+            previous_env = previous.get("env")
+            if (
+                isinstance(previous_env, dict)
+                and previous_env.get("CLAUDE_CODE_EFFORT_LEVEL") == effort
+            ):
+                previous_env.pop("CLAUDE_CODE_EFFORT_LEVEL")
             if previous != settings:
                 raise GatewaySettingsError(
                     "Happier's Claudex settings changed. Restore them before configuring again."
