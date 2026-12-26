@@ -44,6 +44,7 @@ from claudex.infrastructure.happier import (
     claude_path,
     configure_happier,
     happier_path,
+    home_project_gateway_conflict,
     launch_happier,
     require_happier_platform,
 )
@@ -574,6 +575,12 @@ def _configure(args: argparse.Namespace, settings: Settings) -> int:
         print(f"ANTHROPIC_BASE_URL  {snapshot.settings['env']['ANTHROPIC_BASE_URL']}")
         print("Set these values in a Happier profile using native auth.")
         print(f"Happier setup guide  {_REPOSITORY}/wiki/Happier")
+        if home_project_gateway_conflict(snapshot):
+            print(
+                "Happier sessions started in ~ may stall because ~/.claude/settings.json "
+                "has a different Claudex gateway token. Start the session in a project subfolder.",
+                file=sys.stderr,
+            )
         return 0
     if args.command == "configure" and args.export:
         raise GatewaySettingsError("Use --export with claudex configure desktop.")

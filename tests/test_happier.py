@@ -142,6 +142,7 @@ def test_configure_happier_entry_point_pins_helper_to_gateway(
     snapshot = _snapshot(token, port)
     store.publish(port, "registration", token, snapshot.settings)
     monkeypatch.setenv("CLAUDEX_STATE_DIR", str(state))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(cli, "ensure_gateway", lambda *_: store.snapshot(port))
     monkeypatch.setattr(cli, "_desktop_helper_command", lambda: (sys.executable, "-m", "claudex"))
     monkeypatch.setattr(cli, "claude_path", lambda _: Path("/test/claude"))
@@ -187,6 +188,67 @@ def test_configure_happier_entry_point_pins_helper_to_gateway(
     )
     denied = capsys.readouterr()
     assert token not in denied.out + denied.err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+@pytest.mark.parametrize(
+    ("case", "warn"),
+    [
+        ("different", True),
+        ("same", False),
+        ("empty", False),
+        ("different_url", False),
+        ("missing", False),
+        ("unreadable", False),
+        ("invalid", False),
+    ],
+)
+def test_configure_happier_warns_about_conflicting_home_project_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    warn: bool,
+) -> None:
+    state = tmp_path / "state"
+    store = GatewaySettingsStore(state)
+    token = store.load(8765, "registration")
+    snapshot = _snapshot(token)
+    store.publish(8765, "registration", token, snapshot.settings)
+    home_settings = tmp_path / ".claude" / "settings.json"
+    old_token = "stale-synthetic-token"
+    env = {
+        "ANTHROPIC_BASE_URL": "http://127.0.0.1:8765",
+        "ANTHROPIC_AUTH_TOKEN": old_token,
+    }
+    if case == "same":
+        env["ANTHROPIC_AUTH_TOKEN"] = token
+    elif case == "empty":
+        env["ANTHROPIC_AUTH_TOKEN"] = ""
+    elif case == "different_url":
+        env["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:18765"
+    if case == "unreadable":
+        home_settings.parent.write_text("not a directory")
+    elif case != "missing":
+        home_settings.parent.mkdir()
+        home_settings.write_text("invalid" if case == "invalid" else json.dumps({"env": env}))
+    original = home_settings.read_bytes() if home_settings.is_file() else None
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "different-claude-config"))
+    monkeypatch.setenv("CLAUDEX_STATE_DIR", str(state))
+    monkeypatch.setattr(cli, "ensure_gateway", lambda *_: store.snapshot(8765))
+    monkeypatch.setattr(cli, "_desktop_helper_command", lambda: (sys.executable, "-m", "claudex"))
+    monkeypatch.setattr(cli, "claude_path", lambda _: Path("/test/claude"))
+    monkeypatch.setattr(sys, "argv", ["claudex", "configure", "happier"])
+
+    assert cli.main() == 0
+    output = capsys.readouterr()
+    assert ("~/.claude/settings.json" in output.err) is warn
+    if warn:
+        assert "project subfolder" in output.err
+    assert token not in output.out + output.err
+    assert old_token not in output.out + output.err
+    assert (home_settings.read_bytes() if home_settings.is_file() else None) == original
 
 
 @pytest.mark.parametrize("arguments", [["happier"], ["configure", "happier"]])

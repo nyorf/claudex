@@ -24,6 +24,24 @@ def require_happier_platform() -> None:
         raise GatewaySettingsError("The Happier integration is available on macOS and Linux.")
 
 
+def home_project_gateway_conflict(snapshot: GatewaySnapshot) -> bool:
+    try:
+        settings = _read(Path.home() / ".claude" / "settings.json")
+    except GatewaySettingsError, OSError, RuntimeError:
+        return False
+    env = settings.get("env") if settings is not None else None
+    if not isinstance(env, dict):
+        return False
+    token = env.get("ANTHROPIC_AUTH_TOKEN")
+    gateway_env = snapshot.settings["env"]
+    return (
+        isinstance(token, str)
+        and bool(token)
+        and token != gateway_env["ANTHROPIC_AUTH_TOKEN"]
+        and env.get("ANTHROPIC_BASE_URL") == gateway_env["ANTHROPIC_BASE_URL"]
+    )
+
+
 def configure_happier(
     state_dir: Path, port: int, snapshot: GatewaySnapshot, helper: tuple[str, ...]
 ) -> Path:
