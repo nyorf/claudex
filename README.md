@@ -122,6 +122,27 @@ configuration. To start sessions from the app, save the three values from
 [Happier setup guide](https://github.com/nyorf/claudex/wiki/Happier) to pair your computer
 and check the model picker.
 
+### Resume after a gateway change
+
+When Claude asks for a credential after a reboot, Claudex can restart the same saved gateway.
+A gateway stopped with `claudex stop` requires an explicit start or resume.
+
+If Happier reports an `apiKeyHelper` error after a restart or profile switch, stop the affected
+session in Happier. On the paired computer, use its original `CLAUDE_CONFIG_DIR`, Happier session
+ID, and the ChatGPT profile you want the conversation to use.
+
+```sh
+claudex happier --resume HAPPIER_SESSION_ID \
+  --config-dir '/path/to/original/claude-config' --profile personal --port 8765
+```
+
+The command starts the saved gateway if needed, checks the selected profile and managed settings,
+and resumes the existing Happier session with its transcript. If the gateway has a different saved
+profile, start the intended profile first. If several transcripts share the configuration and the
+credential needs replacing, add `--allow-shared-config` only after stopping the other running
+sessions and confirming they can use the selected profile. If the model configuration differs,
+review the settings before recovery.
+
 ## Manage the proxy
 
 ```sh

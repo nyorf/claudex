@@ -46,7 +46,9 @@ from claudex.infrastructure.happier import (
     happier_path,
     home_project_gateway_conflict,
     launch_happier,
+    recover_happier,
     require_happier_platform,
+    resume_happier,
 )
 from claudex.infrastructure.terminal import launch_native, launch_terminal
 from claudex.infrastructure.update import UpdateError, update_installation
@@ -60,6 +62,7 @@ _USAGE = "https://chatgpt.com/settings/usage"
 _REPOSITORY = "https://github.com/nyorf/claudex"
 _DESKTOP_HELPER = "_desktop-credential"
 _FINGERPRINT = re.compile(r"[a-f0-9]{64}\Z")
+_HAPPIER_SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*\Z")
 _NATIVE_INFORMATION = (["--help"], ["-h"], ["--version"], ["-v"])
 
 
@@ -139,6 +142,15 @@ def _parser() -> argparse.ArgumentParser:
         _launch_options(command)
         _saved_port_option(command, default=None)
         command.add_argument("--saved", action="store_true", help="Reuse the saved proxy options")
+    happier.add_argument(
+        "--resume", metavar="SESSION_ID", help="Resume an existing Happier session"
+    )
+    happier.add_argument("--config-dir", type=Path, help="Use the session's original Claude config")
+    happier.add_argument(
+        "--allow-shared-config",
+        action="store_true",
+        help="Approve recovery for all transcripts sharing the original config",
+    )
     serve.add_argument(
         "-f", "--foreground", action="store_true", help="Keep the proxy in this terminal"
     )
@@ -672,6 +684,10 @@ def _open_cli(args: argparse.Namespace, settings: Settings) -> int:
 
 def _open_happier(args: argparse.Namespace, settings: Settings) -> int:
     require_happier_platform()
+    if args.resume is not None:
+        return _resume_happier(args, settings)
+    if args.config_dir is not None or args.allow_shared_config:
+        raise GatewaySettingsError("Use --config-dir and --allow-shared-config with --resume.")
     executable = happier_path()
     claude = claude_path(settings.claude_bin)
     snapshot = _acquire_proxy(args, settings)
@@ -679,6 +695,41 @@ def _open_happier(args: argparse.Namespace, settings: Settings) -> int:
         settings.state_dir, args.port, snapshot, _desktop_helper_command()
     )
     return launch_happier(directory, executable, claude, args.port)
+
+
+def _resume_happier(args: argparse.Namespace, settings: Settings) -> int:
+    if _HAPPIER_SESSION_ID.fullmatch(args.resume) is None:
+        raise GatewaySettingsError("Enter a valid Happier session ID.")
+    if args.config_dir is None or not args.profile:
+        raise GatewaySettingsError("Resume with --config-dir and an explicit --profile.")
+    if args.saved or any(value is not None for value in (args.model, args.effort, args.model_map)):
+        raise GatewaySettingsError("Resume uses the selected profile's saved gateway options.")
+    port = args.port
+    state = settings.state_dir
+    executable = happier_path()
+    claude = claude_path(settings.claude_bin)
+    helper = _desktop_helper_command()
+    saved = _saved_snapshot(settings, port)
+    if saved is None or saved.launch is None or saved.launch.profile != args.profile:
+        raise GatewaySettingsError(
+            f"The saved proxy on port {port} uses a different profile or has no saved launch. "
+            "Start the proxy for the selected profile before resuming."
+        )
+    _check_other_port(state, port)
+    expected = saved.settings["env"]["ANTHROPIC_AUTH_TOKEN"]
+    snapshot = _ensure_saved_happier_gateway(state, port, helper, expected)
+    if snapshot.launch is None or snapshot.launch.profile != args.profile:
+        raise GatewaySettingsError("The proxy profile changed. Check the running proxy and retry.")
+    directory = args.config_dir.expanduser().absolute()
+    recover_happier(state, port, snapshot, helper, directory, allow_shared=args.allow_shared_config)
+    return resume_happier(directory, executable, claude, port, args.resume)
+
+
+def _ensure_saved_happier_gateway(
+    state: Path, port: int, helper: tuple[str, ...], expected: str, *, automatic: bool = False
+) -> GatewaySnapshot:
+    command = (*helper, "serve", "--foreground", "--port", str(port), "--saved")
+    return ensure_gateway(state, port, command, expected_token=expected, automatic=automatic)
 
 
 async def _run_traced_cli(args: argparse.Namespace, settings: Settings, trace: TraceSink) -> int:
@@ -798,6 +849,7 @@ def _desktop_credential(args: list[str]) -> int:
     parser.add_argument("--port", type=_port, required=True)
     parser.add_argument("--fingerprint", required=True)
     parser.add_argument("--require-gateway-url", action="store_true")
+    parsed = None
     try:
         parsed = parser.parse_args(args)
         if parsed.require_gateway_url and os.environ.get("ANTHROPIC_BASE_URL") != (
@@ -810,11 +862,20 @@ def _desktop_credential(args: list[str]) -> int:
             )
             return 1
         token = _saved_desktop_credential(parsed.state_dir, parsed.port, parsed.fingerprint)
-    except GatewaySettingsError:
-        print(
-            "Desktop gateway credential is unavailable. Configure Claude Desktop again.",
-            file=sys.stderr,
-        )
+        if parsed.require_gateway_url:
+            snapshot = _ensure_saved_happier_gateway(
+                parsed.state_dir, parsed.port, _desktop_helper_command(), token, automatic=True
+            )
+            if not compare_digest(snapshot.settings["env"]["ANTHROPIC_AUTH_TOKEN"], token):
+                raise GatewaySettingsError("The gateway credential was replaced during startup.")
+    except GatewaySettingsError as exc:
+        message = "Desktop gateway credential is unavailable. Configure Claude Desktop again."
+        if parsed is not None and parsed.require_gateway_url:
+            message = (
+                f"Happier gateway credential is unavailable. {exc} "
+                "Use claudex happier --resume with the original config and selected profile."
+            )
+        print(message, file=sys.stderr)
         return 1
     print(token)
     return 0
@@ -896,8 +957,6 @@ def _interactive_update(args: argparse.Namespace) -> bool:
 
 
 def main() -> int:
-    if sys.argv[1:2] == [_DESKTOP_HELPER]:
-        return _desktop_credential(sys.argv[2:])
     if sys.platform == "linux" and getattr(sys, "frozen", False):
         # external programs need the library search path from before the bundle started
         original = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
@@ -905,6 +964,8 @@ def main() -> int:
             os.environ.pop("LD_LIBRARY_PATH", None)
         else:
             os.environ["LD_LIBRARY_PATH"] = original
+    if sys.argv[1:2] == [_DESKTOP_HELPER]:
+        return _desktop_credential(sys.argv[2:])
     args = _parse_args(sys.argv[1:])
     configure_logging()
     try:

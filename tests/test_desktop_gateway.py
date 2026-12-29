@@ -11,7 +11,12 @@ import pytest
 
 from claudex.domain.readiness import readiness_proof
 from claudex.infrastructure import desktop_gateway
-from claudex.infrastructure.gateway_settings import GatewaySettingsError, GatewaySettingsStore
+from claudex.infrastructure.gateway_settings import (
+    GatewayLaunch,
+    GatewaySettingsError,
+    GatewaySettingsStore,
+    GatewaySnapshot,
+)
 
 _PORT = 18887
 
@@ -96,6 +101,40 @@ def test_stopped_legacy_gateway_requests_explicit_serve(
     monkeypatch.setattr(desktop_gateway, "_port_available", lambda *_: True)
     with pytest.raises(GatewaySettingsError, match="Start the gateway"):
         desktop_gateway.ensure_gateway(tmp_path, _PORT, None)
+
+
+def test_automatic_restart_respects_an_explicit_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _published(tmp_path)
+    store = GatewaySettingsStore(tmp_path)
+    original = store.snapshot(_PORT)
+    token = settings["env"]["ANTHROPIC_AUTH_TOKEN"]
+    launch = GatewayLaunch("profile", "claudex-opus", "high", tmp_path / "models.yaml", False)
+    store.publish(_PORT, original.binding, token, settings, launch)
+    monkeypatch.setattr(desktop_gateway, "_probe", lambda *_: False)
+    monkeypatch.setattr(desktop_gateway, "_port_available", lambda *_: True)
+    starts = []
+
+    def start(
+        state_dir: Path, port: int, command: tuple[str, ...], predecessor: GatewaySnapshot
+    ) -> GatewaySnapshot:
+        starts.append((state_dir, port, command, predecessor.stop_requested))
+        store.publish(_PORT, original.binding, token, settings, launch)
+        return store.snapshot(_PORT)
+
+    monkeypatch.setattr(desktop_gateway, "_start_gateway", start)
+    command = ("/synthetic",)
+    desktop_gateway.ensure_gateway(tmp_path, _PORT, command, expected_token=token, automatic=True)
+    assert desktop_gateway.stop_gateway(tmp_path, _PORT) is False
+    assert store.snapshot(_PORT).stop_requested
+    with pytest.raises(GatewaySettingsError, match="proxy was stopped"):
+        desktop_gateway.ensure_gateway(
+            tmp_path, _PORT, command, expected_token=token, automatic=True
+        )
+    desktop_gateway.ensure_gateway(tmp_path, _PORT, command, expected_token=token)
+    assert not store.snapshot(_PORT).stop_requested
+    assert starts == [(tmp_path, _PORT, command, False), (tmp_path, _PORT, command, True)]
 
 
 def test_background_process_starts_detached_and_waits_for_authentication(

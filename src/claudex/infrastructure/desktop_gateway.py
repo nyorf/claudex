@@ -107,6 +107,7 @@ def ensure_gateway(
     command: tuple[str, ...] | None,
     *,
     expected_token: str | None = None,
+    automatic: bool = False,
 ) -> GatewaySnapshot:
     with _startup_lock(state_dir, port):
         current = _snapshot(state_dir, port)
@@ -123,6 +124,10 @@ def ensure_gateway(
             )
         if command is None:
             raise GatewaySettingsError("Start the gateway with claudex serve first.")
+        if automatic and (current is None or current.stop_requested):
+            raise GatewaySettingsError("The proxy was stopped. Start it or resume explicitly.")
+        if automatic and current is not None and current.launch is None:
+            raise GatewaySettingsError("No proxy launch is saved. Start it with claudex serve.")
         return _start_gateway(state_dir, port, command, current if expected_token else None)
 
 
@@ -199,8 +204,11 @@ def _wait_started(
 def stop_gateway(state_dir: Path, port: int) -> bool:
     with _startup_lock(state_dir, port):
         snapshot = _snapshot(state_dir, port)
+        store = GatewaySettingsStore(state_dir)
         if snapshot is None or not _probe(port, _token(snapshot)):
             if _port_available(port):
+                if snapshot is not None:
+                    store.mark_stopped(port, snapshot)
                 return False
             raise GatewaySettingsError("The local port belongs to an unverified gateway.")
         token = _token(snapshot).encode("ascii")
@@ -244,7 +252,8 @@ def stop_gateway(state_dir: Path, port: int) -> bool:
         while time.monotonic() < deadline:
             if not _probe(port, _token(snapshot)) and _port_available(port):
                 remaining = max(0, deadline - time.monotonic())
-                with GatewaySettingsStore(state_dir).running_instance(timeout=remaining):
+                with store.running_instance(timeout=remaining):
+                    store.mark_stopped(port, snapshot)
                     return True
             time.sleep(0.1)
         raise GatewaySettingsError("The Claudex gateway did not stop in time.")

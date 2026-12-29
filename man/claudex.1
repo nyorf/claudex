@@ -39,6 +39,12 @@ for their usage.
 Start the proxy if needed and open Claude Desktop.
 .It Cm happier Op Ar options
 Start the proxy if needed and open a Happier-managed Claude Code session on macOS or Linux.
+.It Cm happier Fl -resume Ar session-id Fl -config-dir Ar path Fl -profile Ar profile Op Fl -port Ar port Op Fl -allow-shared-config
+Resume an inactive Happier session using its original Claude configuration and transcript.
+The saved gateway must use the selected profile.
+Stop other sessions sharing the configuration before using
+.Fl -allow-shared-config
+to approve the credential change for those sessions.
 .It Cm serve Op Fl -foreground Op Ar options
 Start the proxy in the background.
 With

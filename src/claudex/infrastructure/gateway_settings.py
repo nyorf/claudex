@@ -77,6 +77,7 @@ class GatewaySnapshot(NamedTuple):
     route_aliases: dict[str, str] | None = None
     route_families: dict[str, str] | None = None
     predecessor: tuple[str, str] | None = None
+    stop_requested: bool = False
 
 
 def _route_models(settings: Settings) -> list[str] | None:
@@ -398,6 +399,7 @@ class GatewaySettingsStore:
             if not _matches_gateway(settings, port, token):
                 raise GatewaySettingsError("The Claude settings do not match the gateway.")
             update = {**record, "binding": binding, "token": token, "settings": settings}
+            update.pop("stop_requested", None)
             if predecessor is not None:
                 update["predecessor"] = [
                     expected_binding,
@@ -427,6 +429,21 @@ class GatewaySettingsStore:
 
     def settings(self, port: int) -> Settings:
         return self.snapshot(port).settings
+
+    def mark_stopped(self, port: int, snapshot: GatewaySnapshot) -> None:
+        path = self._directory / _port_filename(port)
+        with _locked(self._directory, "gateway.lock", private=True):
+            record = _read(path, private=True)
+            token = snapshot.settings["env"]["ANTHROPIC_AUTH_TOKEN"]
+            if (
+                record is None
+                or record.get("binding") != snapshot.binding
+                or not _tokens_equal(record.get("token"), token)
+                or not _matches_snapshot(record, snapshot)
+            ):
+                raise GatewaySettingsError("The saved gateway changed. Check its status.")
+            if not snapshot.stop_requested:
+                _write(path, {**record, "stop_requested": True})
 
     def snapshot(self, port: int) -> GatewaySnapshot:
         path = self._directory / _port_filename(port)
@@ -477,8 +494,11 @@ class GatewaySettingsStore:
             ):
                 raise GatewaySettingsError("Saved gateway transition is invalid.")
             predecessor = (previous[0], previous[1]) if previous is not None else None
+            stop_requested = record.get("stop_requested", False)
+            if not isinstance(stop_requested, bool):
+                raise GatewaySettingsError("The saved gateway stop state is invalid.")
             return GatewaySnapshot(
-                settings, binding, launch, efforts, *desktop, *routes, predecessor
+                settings, binding, launch, efforts, *desktop, *routes, predecessor, stop_requested
             )
 
 
@@ -497,7 +517,9 @@ def _matches_snapshot(record: Settings, snapshot: GatewaySnapshot) -> bool:
         "route_families": snapshot.route_families,
         "predecessor": list(snapshot.predecessor) if snapshot.predecessor is not None else None,
     }
-    return all(record.get(name) == value for name, value in expected.items())
+    return record.get("stop_requested", False) is snapshot.stop_requested and all(
+        record.get(name) == value for name, value in expected.items()
+    )
 
 
 def _record_token(record: Settings) -> str:
