@@ -78,6 +78,7 @@ class GatewaySnapshot(NamedTuple):
     route_families: dict[str, str] | None = None
     predecessor: tuple[str, str] | None = None
     stop_requested: bool = False
+    happier_token: str | None = None
 
 
 def _route_models(settings: Settings) -> list[str] | None:
@@ -305,6 +306,7 @@ def _port_filename(port: int) -> str:
 
 class GatewaySettingsStore:
     def __init__(self, state_dir: Path) -> None:
+        self.state_dir = state_dir
         self._directory = state_dir / "gateways"
 
     def ports(self) -> list[int]:
@@ -348,8 +350,20 @@ class GatewaySettingsStore:
             if reuse_only:
                 raise GatewaySettingsError("The saved gateway changed. Run claudex serve again.")
             token = token_urlsafe(32)
-            _write(path, {"binding": binding, "token": token})
+            replacement = {"binding": binding, "token": token}
+            if record is not None and (saved := _happier_token(record)) is not None:
+                replacement["happier_token"] = saved
+            _write(path, replacement)
             return token
+
+    def happier_token(self, port: int) -> str:
+        path = self._directory / _port_filename(port)
+        with _locked(self._directory, "gateway.lock", private=True):
+            record = _read(path, private=True)
+            if record is None:
+                raise GatewayNotPublishedError("Start Claudex on this port first.")
+            # publish commits the first credential with the matching gateway settings
+            return _happier_token(record) or token_urlsafe(32)
 
     def migrate_binding(
         self, port: int, previous: str, current: str, *, expected_token: str | None = None
@@ -380,6 +394,7 @@ class GatewaySettingsStore:
         predecessor: tuple[str, str] | None = None,
         predecessor_settings: Settings | None = None,
         predecessor_snapshot: GatewaySnapshot | None = None,
+        happier_token: str | None = None,
     ) -> None:
         path = self._directory / _port_filename(port)
         with _locked(self._directory, "gateway.lock", private=True):
@@ -399,6 +414,12 @@ class GatewaySettingsStore:
             if not _matches_gateway(settings, port, token):
                 raise GatewaySettingsError("The Claude settings do not match the gateway.")
             update = {**record, "binding": binding, "token": token, "settings": settings}
+            saved = _happier_token(record)
+            if happier_token is not None:
+                if saved is not None and not _tokens_equal(happier_token, saved):
+                    raise GatewaySettingsError("The Happier credential changed. Restart Claudex.")
+                update["happier_token"] = happier_token
+            _happier_token(update)
             update.pop("stop_requested", None)
             if predecessor is not None:
                 update["predecessor"] = [
@@ -498,13 +519,22 @@ class GatewaySettingsStore:
             if not isinstance(stop_requested, bool):
                 raise GatewaySettingsError("The saved gateway stop state is invalid.")
             return GatewaySnapshot(
-                settings, binding, launch, efforts, *desktop, *routes, predecessor, stop_requested
+                settings,
+                binding,
+                launch,
+                efforts,
+                *desktop,
+                *routes,
+                predecessor,
+                stop_requested,
+                _happier_token(record),
             )
 
 
 def _matches_snapshot(record: Settings, snapshot: GatewaySnapshot) -> bool:
     expected = {
         "settings": snapshot.settings,
+        "happier_token": snapshot.happier_token,
         "launch": snapshot.launch.record() if snapshot.launch is not None else None,
         "effort_levels": (
             {name: list(levels) for name, levels in snapshot.effort_levels.items()}
@@ -520,6 +550,19 @@ def _matches_snapshot(record: Settings, snapshot: GatewaySnapshot) -> bool:
     return record.get("stop_requested", False) is snapshot.stop_requested and all(
         record.get(name) == value for name, value in expected.items()
     )
+
+
+def _happier_token(record: Settings) -> str | None:
+    if "happier_token" not in record:
+        return None
+    token = record["happier_token"]
+    if (
+        not isinstance(token, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{40,128}", token)
+        or _tokens_equal(record.get("token"), token)
+    ):
+        raise GatewaySettingsError("The stored Happier credential is invalid.")
+    return token
 
 
 def _record_token(record: Settings) -> str:

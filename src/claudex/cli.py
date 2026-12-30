@@ -149,7 +149,7 @@ def _parser() -> argparse.ArgumentParser:
     happier.add_argument(
         "--allow-shared-config",
         action="store_true",
-        help="Approve recovery for all transcripts sharing the original config",
+        help=argparse.SUPPRESS,
     )
     serve.add_argument(
         "-f", "--foreground", action="store_true", help="Keep the proxy in this terminal"
@@ -579,7 +579,10 @@ def _configure(args: argparse.Namespace, settings: Settings) -> int:
         executable = claude_path(settings.claude_bin)
         snapshot = ensure_gateway(settings.state_dir, args.port, None)
         directory = configure_happier(
-            settings.state_dir, args.port, snapshot, _desktop_helper_command()
+            settings.state_dir,
+            args.port,
+            snapshot,
+            warn=lambda message: print(message, file=sys.stderr),
         )
         print(f"Happier Claude config  {directory}")
         print(f"CLAUDE_CONFIG_DIR  {directory}")
@@ -691,9 +694,7 @@ def _open_happier(args: argparse.Namespace, settings: Settings) -> int:
     executable = happier_path()
     claude = claude_path(settings.claude_bin)
     snapshot = _acquire_proxy(args, settings)
-    directory = configure_happier(
-        settings.state_dir, args.port, snapshot, _desktop_helper_command()
-    )
+    directory = configure_happier(settings.state_dir, args.port, snapshot)
     return launch_happier(directory, executable, claude, args.port)
 
 
@@ -721,7 +722,7 @@ def _resume_happier(args: argparse.Namespace, settings: Settings) -> int:
     if snapshot.launch is None or snapshot.launch.profile != args.profile:
         raise GatewaySettingsError("The proxy profile changed. Check the running proxy and retry.")
     directory = args.config_dir.expanduser().absolute()
-    recover_happier(state, port, snapshot, helper, directory, allow_shared=args.allow_shared_config)
+    recover_happier(state, port, snapshot, directory)
     return resume_happier(directory, executable, claude, port, args.resume)
 
 

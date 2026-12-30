@@ -15,6 +15,8 @@ import httpx2
 
 from claudex.config.launch import Launch
 from claudex.domain.models import ModelRoute
+from claudex.infrastructure.gateway_settings import GatewaySettingsStore
+from claudex.infrastructure.happier import configure_happier
 from claudex.main import LaunchError, serve_gateway
 from claudex.observability.logging import configure_logging
 
@@ -35,15 +37,18 @@ class SmokeError(Exception):
 
 class _SyntheticProfile:
     async def access_token(self, *, refresh_if: str | None = None) -> str:
-        return "synthetic-openai-token"
+        return f"synthetic-openai-token-{os.environ.get('SYNTHETIC_ACCOUNT', 'default')}"
 
 
 def _synthetic_response(request: httpx2.Request) -> httpx2.Response:
     body = json.loads(request.content)
+    account = os.environ.get("SYNTHETIC_ACCOUNT", "default")
     marker = {_UPSTREAM_MODEL: _MARKER, _SMALL_MODEL: _SMALL_MARKER}.get(body.get("model"))
+    if marker is not None and account != "default":
+        marker = f"{marker}_{account}"
     if (
         str(request.url) != "https://api.openai.com/v1/responses"
-        or request.headers.get("Authorization") != "Bearer synthetic-openai-token"
+        or request.headers.get("Authorization") != f"Bearer synthetic-openai-token-{account}"
         or marker is None
         or body.get("stream") is not True
         or body.get("store") is not False
@@ -410,11 +415,141 @@ async def _check_replaced_credential(url: str, previous: str, current: str) -> N
         raise SmokeError("The gateway accepted an old credential after its configuration changed.")
 
 
+async def _stream_turn(process: asyncio.subprocess.Process, marker: str) -> str:
+    if process.stdin is None or process.stdout is None:
+        raise SmokeError("Claude Code did not open its streaming pipes.")
+    message = {"type": "user", "message": {"role": "user", "content": "Run the synthetic check."}}
+    process.stdin.write((json.dumps(message) + "\n").encode())
+    await process.stdin.drain()
+    async with asyncio.timeout(35):
+        while line := await process.stdout.readline():
+            event = json.loads(line)
+            if event.get("type") != "result":
+                continue
+            if event.get("is_error") or event.get("result") != marker:
+                raise SmokeError("Claude Code did not use the selected synthetic account.")
+            session_id = event.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise SmokeError("Claude Code did not report its session ID.")
+            return session_id
+    raise SmokeError("Claude Code stopped before completing a streaming turn.")
+
+
+async def _resume_switch_sessions(
+    processes: list[asyncio.subprocess.Process],
+    session_ids: list[str],
+    binary: str,
+    env: dict[str, str],
+    cwd: Path,
+) -> None:
+    for process in processes:
+        if process.returncode is not None:
+            raise SmokeError("Claude Code exited during account switching.")
+        if process.stdin is None:
+            raise SmokeError("Claude Code did not open its streaming input.")
+        process.stdin.close()
+    async with asyncio.timeout(10):
+        await asyncio.gather(*(process.wait() for process in processes))
+    if any(process.returncode != 0 for process in processes):
+        raise SmokeError("Claude Code did not close the session cleanly.")
+    resumed = await asyncio.gather(
+        *(
+            _claude_result(
+                binary,
+                ["--resume", session_id, "--model", _ALIAS, "--effort", "high"],
+                env,
+                cwd,
+                "Continue the synthetic check.",
+            )
+            for session_id in session_ids
+        )
+    )
+    if any(
+        result.get("session_id") != session_id or result.get("result") != f"{_MARKER}_a"
+        for session_id, result in zip(session_ids, resumed, strict=True)
+    ):
+        raise SmokeError("Claude Code did not resume the original session after switching.")
+
+
+async def _check_happier_account_switches(
+    binary: str, env: dict[str, str], cwd: Path, port: int
+) -> None:
+    state = Path(env["CLAUDEX_STATE_DIR"])
+    server = await _start_gateway(
+        {**env, "SYNTHETIC_ACCOUNT": "a"}, cwd, port, binding="happier-synthetic-a"
+    )
+    processes: list[asyncio.subprocess.Process] = []
+    try:
+        await _readiness(server)
+        snapshot = GatewaySettingsStore(state).snapshot(port)
+        config = configure_happier(state, port, snapshot)
+        settings = json.loads((config / "settings.json").read_text())
+        credential = settings["env"]["ANTHROPIC_AUTH_TOKEN"]
+        for _ in range(2):
+            processes.append(
+                await asyncio.create_subprocess_exec(
+                    binary,
+                    "--strict-mcp-config",
+                    "--tools",
+                    "",
+                    "--model",
+                    _ALIAS,
+                    "--effort",
+                    "high",
+                    "--verbose",
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "-p",
+                    cwd=cwd,
+                    env={**env, "CLAUDE_CONFIG_DIR": str(config)},
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+            )
+        session_ids = await asyncio.gather(*(_stream_turn(p, f"{_MARKER}_a") for p in processes))
+        if len(set(session_ids)) != len(processes):
+            raise SmokeError("Claude Code sessions did not have distinct session IDs.")
+        for index in range(10):
+            account = "b" if index % 2 == 0 else "a"
+            await _stop_gateway(server)
+            server = await _start_gateway(
+                {**env, "SYNTHETIC_ACCOUNT": account},
+                cwd,
+                port,
+                binding=f"happier-synthetic-{account}",
+            )
+            await _readiness(server)
+            current = GatewaySettingsStore(state).snapshot(port)
+            if current.happier_token != credential:
+                raise SmokeError("The Happier credential changed after switching accounts.")
+            current_ids = await asyncio.gather(
+                *(_stream_turn(p, f"{_MARKER}_{account}") for p in processes)
+            )
+            if current_ids != session_ids:
+                raise SmokeError("Claude Code changed its session while switching accounts.")
+        await _resume_switch_sessions(
+            processes, session_ids, binary, {**env, "CLAUDE_CONFIG_DIR": str(config)}, cwd
+        )
+    finally:
+        for process in processes:
+            if process.stdin is not None:
+                process.stdin.close()
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.terminate()
+        await asyncio.gather(*(process.wait() for process in processes))
+        await _stop_gateway(server)
+
+
 async def _run(binary: str, root: Path) -> None:
     env = _isolated_environment(root)
     cwd = root / "work"
     port = await _check_ephemeral(binary, env, cwd)
     await _check_persistent(binary, env, cwd, port)
+    await _check_happier_account_switches(binary, env, cwd, port)
 
 
 def main() -> int:
@@ -436,7 +571,7 @@ def main() -> int:
         raise SystemExit("The standalone smoke test could not complete.") from None
     print(
         "Standalone gateway checks passed, including plain Claude Code "
-        "before and after restart and settings restoration."
+        "before and after restart, settings restoration, and ten Happier account switches."
     )
     return 0
 

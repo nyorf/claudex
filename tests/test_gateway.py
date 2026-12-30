@@ -224,6 +224,35 @@ async def test_readiness_rejects_repeated_challenge_headers() -> None:
     assert "proof" not in response.json()
 
 
+async def test_happier_credentials_only_authorize_inference_on_their_own_port() -> None:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["authorization"] == "Bearer current"
+        return _stream(_completed(_text("ok")))
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as upstream:
+        gateway = create_gateway(
+            {"claudex-opus": _ROUTE},
+            client=upstream,
+            token_provider=Tokens(),
+            gateway_token=_GATEWAY_TOKEN,
+            happier_token="port-a",
+            stop=lambda: pytest.fail("Happier must not stop the gateway"),
+        )
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=gateway), base_url="http://local"
+        ) as client:
+            for token, status in (("port-a", 200), ("port-b", 401), (_GATEWAY_TOKEN, 200)):
+                models = await client.get("/v1/models", headers={"x-api-key": token})
+                response = await client.post(
+                    "/v1/messages", headers={"Authorization": f"Bearer {token}"}, json=_request()
+                )
+                assert models.status_code == response.status_code == status
+            challenge = (await client.get("/control/challenge")).json()["challenge"]
+            proof = hmac.digest(b"port-a", b"claudex-stop-v1:" + challenge.encode(), "sha256").hex()
+            headers = {"X-Claudex-Challenge": challenge, "X-Claudex-Proof": proof}
+            assert (await client.post("/control/stop", headers=headers)).status_code == 401
+
+
 async def test_shutdown_requires_one_use_gateway_proof() -> None:
     stopped: list[bool] = []
     async with httpx2.AsyncClient() as upstream:

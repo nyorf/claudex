@@ -100,6 +100,7 @@ def create_gateway(
     client: httpx2.AsyncClient,
     token_provider: TokenProvider,
     gateway_token: str,
+    happier_token: str | None = None,
     stop: Callable[[], None] | None = None,
     aliases: dict[str, str] | None = None,
     families: dict[str, str] | None = None,
@@ -117,6 +118,7 @@ def create_gateway(
     alias_snapshot = dict(aliases or {})
     family_snapshot = dict(families or {})
     expected_token = gateway_token.encode("utf-8")
+    happier = happier_token.encode("utf-8") if happier_token else None
     fingerprint_key = secrets.token_bytes(32) if openai_trace is not None else None
     shutdown = _Shutdown(expected_token, stop)
     router.add_api_route("/control/challenge", shutdown.challenge, methods=["GET"])
@@ -125,7 +127,11 @@ def create_gateway(
     async def authenticated(request: Request) -> None:
         scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
         supplied = bearer if scheme.lower() == "bearer" else request.headers.get("x-api-key", "")
-        if not supplied or not compare_digest(supplied.encode("utf-8"), expected_token):
+        credential = supplied.encode("utf-8")
+        if not supplied or not (
+            compare_digest(credential, expected_token)
+            or (happier is not None and compare_digest(credential, happier))
+        ):
             raise _UnauthorizedError
 
     @router.get("/health/live")

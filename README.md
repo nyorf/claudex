@@ -122,26 +122,27 @@ configuration. To start sessions from the app, save the three values from
 [Happier setup guide](https://github.com/nyorf/claudex/wiki/Happier) to pair your computer
 and check the model picker.
 
-### Resume after a gateway change
+### Switch accounts or restart the proxy
 
-When Claude asks for a credential after a reboot, Claudex can restart the same saved gateway.
-A gateway stopped with `claudex stop` requires an explicit start or resume.
-
-If Happier reports an `apiKeyHelper` error after a restart or profile switch, stop the affected
-session in Happier. On the paired computer, use its original `CLAUDE_CONFIG_DIR`, Happier session
-ID, and the ChatGPT profile you want the conversation to use.
+Happier sessions using the same Claudex state directory and port share a local credential.
+Every session on that port sends its next request, including conversation history, to the
+active ChatGPT account. Check that the new account may receive that history before switching.
 
 ```sh
-claudex happier --resume HAPPIER_SESSION_ID \
-  --config-dir '/path/to/original/claude-config' --profile personal --port 8765
+claudex stop --port 8765
+claudex serve --profile work --port 8765
+claudex status --port 8765
 ```
 
-The command starts the saved gateway if needed, checks the selected profile and managed settings,
-and resumes the existing Happier session with its transcript. If the gateway has a different saved
-profile, start the intended profile first. If several transcripts share the configuration and the
-credential needs replacing, add `--allow-shared-config` only after stopping the other running
-sessions and confirming they can use the selected profile. If the model configuration differs,
-review the settings before recovery.
+After a reboot, run `claudex serve --saved --port 8765` to restore the saved proxy.
+Once the proxy is ready, continue in the same session. Check which tool actions already
+ran before retrying an interrupted turn. Choose an available model if the new account
+lacks the previous one.
+
+When upgrading from an older version, restart the proxy once with the new executable.
+Claudex updates its older Happier settings in place and keeps transcripts in their original
+directories. If a running client still reports an `apiKeyHelper` error, stop that session
+and follow the [resume instructions](https://github.com/nyorf/claudex/wiki/Happier#resume-a-session-after-a-gateway-change).
 
 ## Manage the proxy
 

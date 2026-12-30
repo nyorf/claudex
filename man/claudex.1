@@ -39,12 +39,12 @@ for their usage.
 Start the proxy if needed and open Claude Desktop.
 .It Cm happier Op Ar options
 Start the proxy if needed and open a Happier-managed Claude Code session on macOS or Linux.
-.It Cm happier Fl -resume Ar session-id Fl -config-dir Ar path Fl -profile Ar profile Op Fl -port Ar port Op Fl -allow-shared-config
+Sessions sharing a state directory and port follow the active ChatGPT profile.
+After restarting the proxy on that port, check which tool actions ran before retrying an interrupted turn.
+.It Cm happier Fl -resume Ar session-id Fl -config-dir Ar path Fl -profile Ar profile Op Fl -port Ar port
 Resume an inactive Happier session using its original Claude configuration and transcript.
 The saved gateway must use the selected profile.
-Stop other sessions sharing the configuration before using
-.Fl -allow-shared-config
-to approve the credential change for those sessions.
+Claudex keeps older transcripts in their original directories.
 .It Cm serve Op Fl -foreground Op Ar options
 Start the proxy in the background.
 With
@@ -75,8 +75,9 @@ prints a preview of a custom map rebased onto the current defaults.
 .It Cm configure Op Cm desktop Op Fl -port Ar port
 Configure plain Claude Code or Claude Desktop for the proxy.
 .It Cm configure Cm happier Op Fl -port Ar port
-Prepare a local Claude configuration for sessions started in Happier.
+Prepare a private Claude configuration for the selected port.
 Copy the printed environment variables into the Happier profile to enable model discovery.
+Keep the local credential in the settings file.
 .It Cm unconfigure
 Restore Claude Code settings from before configuration.
 .It Cm update

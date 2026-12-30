@@ -6,7 +6,7 @@ import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Any
 from uuid import uuid4
 
@@ -40,7 +40,7 @@ _MIXED_USAGE = 265_000
 _DENY = "CLAUDEX_WORKFLOW_DENY"
 _PRIVATE = "CLAUDEX_WORKFLOW_DENIED_FILE"
 _PNG = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+XbcEAAAAASUVORK5CYII="
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 )
 _SCHEMA = {
     "type": "object",
@@ -197,7 +197,7 @@ class _Upstream:
             return _call("mcp__smoke__sample", {})
         if _MCP in json.dumps(results):
             self.observed.add("mcp")
-            if "data:image/png;base64," in json.dumps(results):
+            if f"data:image/png;base64,{_PNG}" in json.dumps(results):
                 self.observed.add("image")
         if "Skill" in tool_names and "skill-dispatched" not in self.observed:
             self.observed.add("skill-dispatched")
@@ -410,26 +410,64 @@ async def _probe_auto_mode(binary: str, root: Path) -> None:
         os.chdir(working_directory)
         try:
             async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
-                await _run_phase(
-                    client,
-                    binary,
-                    launch,
-                    [
-                        "--permission-mode",
-                        "auto",
-                        "--strict-mcp-config",
-                        "--no-session-persistence",
-                        "--tools",
-                        "Bash",
-                        "-p",
-                        "Check the proposed shell command.",
-                    ],
-                )
+                args = [
+                    "--permission-mode",
+                    "auto",
+                    "--strict-mcp-config",
+                    "--no-session-persistence",
+                    "--tools",
+                    "Bash",
+                    "-p",
+                    "Check the proposed shell command.",
+                ]
+                if label in {"invalid verdict", "upstream error"}:
+                    await _run_unchecked_auto_phase(client, binary, launch, args)
+                else:
+                    await _run_phase(client, binary, launch, args)
         finally:
             os.chdir(root)
         if not classifier_attempts or marker.exists() != expected:
             raise SystemExit(f"Auto mode did not honor the synthetic {label} response.")
     print("Auto mode honored a verdict and blocked denied or unreviewed actions.")
+
+
+async def _run_unchecked_auto_phase(
+    client: httpx2.AsyncClient,
+    binary: str,
+    launch: Launch,
+    args: list[str],
+) -> None:
+    with TemporaryFile() as output, TemporaryFile() as errors:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        saved_stdout = os.dup(1)
+        saved_stderr = os.dup(2)
+        try:
+            os.dup2(output.fileno(), 1)
+            os.dup2(errors.fileno(), 2)
+            async with asyncio.timeout(30):
+                code = await run_claude(client, _Profile(), binary, launch, "high", args)
+        finally:
+            os.dup2(saved_stdout, 1)
+            os.dup2(saved_stderr, 2)
+            os.close(saved_stdout)
+            os.close(saved_stderr)
+        output.seek(0)
+        errors.seek(0)
+        lines = (
+            (output.read() + b"\n" + errors.read()).decode("utf-8", errors="replace").splitlines()
+        )
+    diagnostic = (
+        "Error: Auto mode could not check some actions Claude tried, so they did not run: Bash. "
+        "To run them, try again or use another permission mode. [auto_mode_unchecked]"
+    )
+    error_lines = [
+        line.strip()
+        for line in lines
+        if "error" in line.lower() or "traceback" in line.lower() or "[auto_mode_unchecked]" in line
+    ]
+    if code != 1 or error_lines != [diagnostic]:
+        raise SystemExit("Claude Code did not report the expected unchecked Auto mode action.")
 
 
 async def _run_phase(

@@ -37,6 +37,7 @@ from claudex.infrastructure.gateway_settings import (
     GatewaySnapshot,
     refresh_managed_claude,
 )
+from claudex.infrastructure.happier import refresh_happier
 from claudex.infrastructure.terminal import terminal_arguments
 from claudex.observability.logging import cache_log_file
 from claudex.observability.openai_trace import TraceSink, open_trace
@@ -229,11 +230,17 @@ async def _local_gateway(
             if persistence is not None
             else secrets.token_urlsafe(32)
         )
+        happier_token = (
+            await to_thread.run_sync(persistence.store.happier_token, port)
+            if persistence is not None and sys.platform in {"darwin", "linux"}
+            else None
+        )
         app = create_gateway(
             launch.routes,
             client=client,
             token_provider=provider,
             gateway_token=gateway_token,
+            happier_token=happier_token,
             stop=stop.set if stop is not None else None,
             aliases={
                 **launch.aliases,
@@ -270,6 +277,7 @@ async def _local_gateway(
             await to_thread.run_sync(
                 partial(
                     persistence.store.publish,
+                    happier_token=happier_token,
                     effort_levels={
                         alias: tuple(route.efforts) for alias, route in launch.routes.items()
                     },
@@ -298,6 +306,19 @@ async def _local_gateway(
                 settings,
                 persistence.launch,
             )
+            if happier_token is not None:
+                try:
+                    snapshot = await to_thread.run_sync(persistence.store.snapshot, port)
+                    await to_thread.run_sync(
+                        refresh_happier, persistence.store.state_dir, port, snapshot
+                    )
+                except GatewaySettingsError:
+                    print(
+                        "Could not refresh all Happier settings. Review the affected "
+                        "configuration and run claudex configure happier again.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             previous_digest = (
                 sha256(
                     persistence.predecessor.settings["env"]["ANTHROPIC_AUTH_TOKEN"].encode()

@@ -59,6 +59,36 @@ def test_gateway_bearer_is_private_stable_and_port_specific(tmp_path: Path) -> N
     assert stat.S_IMODE((tmp_path / "gateways" / "8765.json").stat().st_mode) == 0o600
 
 
+def test_happier_credential_survives_restarts_and_binding_changes(tmp_path: Path) -> None:
+    store = GatewaySettingsStore(tmp_path)
+    token = store.load(8765, "a")
+    store.publish(8765, "a", token, _settings(8765, token))
+    assert store.snapshot(8765).happier_token is None
+    stable = store.happier_token(8765)
+    competing = store.happier_token(8765)
+    store.publish(8765, "a", token, _settings(8765, token), happier_token=stable)
+    with pytest.raises(GatewaySettingsError, match="changed"):
+        store.publish(8765, "a", token, _settings(8765, token), happier_token=competing)
+    store.mark_stopped(8765, store.snapshot(8765))
+    for binding in ("a", "b", "new-routing", "a"):
+        reopened = GatewaySettingsStore(tmp_path)
+        ordinary = reopened.load(8765, binding)
+        assert ordinary != stable == reopened.happier_token(8765)
+        reopened.publish(8765, binding, ordinary, _settings(8765, ordinary), happier_token=stable)
+        assert reopened.snapshot(8765).happier_token == stable
+        assert stable not in json.dumps(reopened.settings(8765))
+    store.load(8766, "a")
+    assert store.happier_token(8766) != stable
+
+
+def test_happier_rejects_malformed_or_control_credentials(tmp_path: Path) -> None:
+    store = GatewaySettingsStore(tmp_path)
+    token = store.load(8765, "a")
+    for invalid in (token, "bad", " " * 48):
+        with pytest.raises(GatewaySettingsError, match="Happier credential"):
+            store.publish(8765, "a", token, _settings(8765, token), happier_token=invalid)
+
+
 def test_binding_change_invalidates_old_credential_and_published_settings(tmp_path: Path) -> None:
     store = GatewaySettingsStore(tmp_path)
     first = store.load(8765, "registration-a")
@@ -80,7 +110,8 @@ def test_transition_compares_and_publishes_the_complete_gateway(tmp_path: Path) 
     old_binding, new_binding = "a" * 64, "b" * 64
     old_token = store.load(8765, old_binding)
     old_settings = _settings(8765, old_token)
-    store.publish(8765, old_binding, old_token, old_settings)
+    stable = store.happier_token(8765)
+    store.publish(8765, old_binding, old_token, old_settings, happier_token=stable)
     original = store.snapshot(8765)
     new_token = "n" * 45
     with pytest.raises(GatewaySettingsError, match="no longer matches"):
@@ -115,6 +146,7 @@ def test_transition_compares_and_publishes_the_complete_gateway(tmp_path: Path) 
     )
     snapshot = store.snapshot(8765)
     assert snapshot.binding == new_binding
+    assert snapshot.happier_token == stable
     assert snapshot.predecessor == (old_binding, sha256(old_token.encode()).hexdigest())
     with pytest.raises(GatewaySettingsError, match="no longer matches"):
         store.publish(
