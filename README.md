@@ -74,6 +74,10 @@ When Claudex opens a saved profile, macOS may ask whether Claudex can access
 `org.claudex.chatgpt` in Keychain. Enter your `login` keychain password in that dialog. It
 usually matches the password you use to sign in to your Mac. Choose **Allow** for this
 request or **Always Allow** to save permission for this copy of Claudex.
+
+The background proxy cannot display a Keychain prompt. If it needs permission, run
+`claudex models --available --profile personal` in a terminal with your profile name.
+Choose **Always Allow** if you want this copy to access the item in the background.
 If the prompt returns after an update or access fails, see the
 [macOS Keychain instructions](https://github.com/nyorf/claudex/wiki/Configuration#macos-keychain-prompt).
 
@@ -166,12 +170,24 @@ script installs.
 
 ## Manage profiles
 
+**Upgrading from 1.3.4 or earlier** — Finish active turns, run `claudex stop` and close
+older Claudex processes before accessing a profile with the new version. Start the saved
+proxy with `claudex serve --saved`. The first credential operation backs up and upgrades
+`profiles.json`. Older versions cannot read the new profile index. See the
+[profile upgrade guide](https://github.com/nyorf/claudex/wiki/Configuration#profile-index-upgrades)
+before downgrading.
+
 Use `claudex login work` to add another account or workspace. Run `claudex use work` to make
 it the default for future launches. For one launch, pass `--profile work` to `serve` or `desktop`,
 or `--proxy-profile work` to `cli`.
 `claudex models --available` lists models for the selected profile. Each open gateway keeps
 its original profile. Use `claudex logout personal` to clear credentials while keeping the
 registration, or `claudex remove personal` to forget the profile.
+
+Authorized sessions can keep using a profile while you answer a Keychain prompt or
+complete browser sign-in. If the profile changes during sign-in, retry with the intended profile.
+If Claudex cannot confirm a credential update, run `claudex login personal` with the
+affected profile name to sign in again.
 
 ## Map models
 

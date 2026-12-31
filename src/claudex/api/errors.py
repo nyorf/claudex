@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from claudex.domain.accounts import AccountError
+from claudex.domain.accounts import AccountError, ProfileBusyError, ProfileRevisionConflictError
 from claudex.domain.gateway import (
     GatewayError,
     InvalidMessagesRequestError,
@@ -36,6 +36,8 @@ def gateway_error(exc: GatewayError | InvalidMessagesRequestError | AccountError
         return ErrorResponse(404, "not_found_error", str(exc))
     if isinstance(exc, InvalidMessagesRequestError):
         return ErrorResponse(400, "invalid_request_error", str(exc))
+    if isinstance(exc, ProfileBusyError | ProfileRevisionConflictError):
+        return ErrorResponse(503, "api_error", str(exc), retry_after="1", retryable=True)
     if isinstance(exc, AccountError):
         error_type = "authentication_error" if exc.status_code == 401 else "api_error"
         return ErrorResponse(exc.status_code, error_type, str(exc), retryable=False)

@@ -1,4 +1,4 @@
-.Dd November 16, 2026
+.Dd December 31, 2026
 .Dt CLAUDEX 1
 .Os
 .Sh NAME
@@ -17,6 +17,15 @@ Run
 .Nm
 without a command to show the proxy status and default profile.
 Interactive commands show an available stable update at most once every 24 hours.
+.Pp
+Before upgrading from 1.3.4 or earlier, finish active turns, run
+.Cm claudex stop
+and close older Claudex processes.
+The first credential operation backs up and upgrades the profile index.
+Older versions cannot read the new index.
+Use
+.Cm claudex serve Fl -saved
+to restart a saved proxy.
 .Sh COMMANDS
 .Bl -tag -width Ds
 .It Cm cli Op Ar claude-arguments

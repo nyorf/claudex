@@ -25,6 +25,7 @@ from claudex.config.settings import Settings
 from claudex.domain.accounts import AccountError, ReauthenticationRequiredError, TokenProvider
 from claudex.domain.models import resolve_route
 from claudex.infrastructure.catalog import CatalogError, CatalogModel, fetch_catalog
+from claudex.infrastructure.credentials import CredentialStore
 from claudex.infrastructure.desktop import (
     DesktopProfileSetupError,
     configure_desktop,
@@ -277,7 +278,12 @@ async def _startup_options(
 ) -> tuple[str, bool]:
     interactive = args.command in {"cli", "desktop", "happier"}
     async with _client() as client:
-        accounts = AccountManager(settings.state_dir, client=client)
+        background = args.command == "serve" and not sys.stdin.isatty()
+        accounts = AccountManager(
+            settings.state_dir,
+            client=client,
+            credentials=CredentialStore(interactive=not background),
+        )
         default, _, known = await _default_profile(accounts)
         if args.saved and existing is None:
             raise GatewaySettingsError("No proxy launch is saved on this port. Run claudex serve.")
@@ -553,7 +559,11 @@ async def _dispatch(args: argparse.Namespace, settings: Settings) -> int:
     if args.command in {"configure", "unconfigure"}:
         return await asyncio.to_thread(_configure, args, settings)
     async with _client() as client:
-        accounts = AccountManager(settings.state_dir, client=client)
+        accounts = AccountManager(
+            settings.state_dir,
+            client=client,
+            credentials=CredentialStore(interactive=args.command != "serve"),
+        )
         if args.command == "serve" and args.saved:
             if _overrides(args):
                 raise LaunchError("Use --saved without profile, model, effort, or map overrides.")

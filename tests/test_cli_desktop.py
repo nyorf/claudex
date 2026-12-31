@@ -8,7 +8,11 @@ from typing import Any
 import pytest
 
 from claudex import cli
-from claudex.domain.accounts import ReauthenticationRequiredError
+from claudex.domain.accounts import (
+    CredentialAuthorizationRequiredError,
+    ReauthenticationRequiredError,
+)
+from claudex.infrastructure import credentials
 from claudex.infrastructure.gateway_settings import (
     GatewayLaunch,
     GatewaySettingsError,
@@ -254,6 +258,39 @@ def test_cli_passes_native_options_and_consumes_only_proxy_options() -> None:
     args = cli._parse_args(["cli", "--proxy-profile", "personal", *native])
     assert args.claude_args == native
     assert args.profile == "personal" and args.model is None and args.effort is None
+
+
+@pytest.mark.parametrize(
+    ("startup", "terminal", "interactive"),
+    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
+)
+async def test_serve_only_allows_keychain_prompts_during_terminal_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    startup: bool,
+    terminal: bool,
+    interactive: bool,
+) -> None:
+    state, _ = _isolated_paths(tmp_path, monkeypatch)
+    state.mkdir()
+    credentials.ProfileStore(state).write(
+        credentials.ProfileIndex("host", {"work": "reg"}, "work", {"work": "a" * 32})
+    )
+    calls = []
+
+    def unavailable(*, interactive: bool) -> credentials.CredentialBackend:
+        calls.append(interactive)
+        raise CredentialAuthorizationRequiredError()
+
+    monkeypatch.setattr(credentials, "_os_keyring", unavailable)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: terminal)
+    args = cli._parse_args(["serve", "--foreground", "--profile", "work"])
+    with pytest.raises(CredentialAuthorizationRequiredError):
+        if startup:
+            await cli._startup_options(args, cli.Settings(), None)
+        else:
+            await cli._dispatch(args, cli.Settings())
+    assert calls == [interactive]
 
 
 def test_trace_launch_uses_saved_account_without_using_the_saved_gateway(

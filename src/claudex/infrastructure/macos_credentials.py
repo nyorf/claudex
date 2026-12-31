@@ -1,24 +1,26 @@
 import ctypes
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from claudex.domain.accounts import AccountError
+from claudex.domain.accounts import (
+    AccountError,
+    CredentialAuthorizationRequiredError,
+    ProfileBusyError,
+)
 
 _NOT_FOUND = -25300
 _DUPLICATE = -25299
 _AUTHORIZATION_ERRORS = {-128, -25293, -25308}
+_INTERACTION_LOCK = threading.Lock()
+_INTERACTION_WAIT = 0.1
 
 
 def _check(status: int) -> None:
     if status in _AUTHORIZATION_ERRORS:
-        raise AccountError(
-            f"macOS Keychain did not authorize Claudex (error {status}). "
-            "Run Claudex from your macOS desktop session and approve access "
-            "if Keychain prompts you.",
-            status_code=503,
-        )
+        raise CredentialAuthorizationRequiredError()
     if status:
         raise AccountError(
             f"macOS Keychain returned error {status}. Check Keychain Access and try again.",
@@ -27,8 +29,9 @@ def _check(status: int) -> None:
 
 
 class MacOSCredentialBackend:
-    def __init__(self, keychain_path: Path | None = None) -> None:
+    def __init__(self, keychain_path: Path | None = None, *, interactive: bool = True) -> None:
         self._keychain_path = keychain_path
+        self._interactive = interactive
         self._security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
         self._core = ctypes.CDLL(
             "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
@@ -65,8 +68,38 @@ class MacOSCredentialBackend:
         self._security.SecKeychainItemDelete.restype = ctypes.c_int32
         self._security.SecKeychainItemFreeContent.argtypes = [pointer, pointer]
         self._security.SecKeychainItemFreeContent.restype = ctypes.c_int32
+        self._security.SecKeychainGetUserInteractionAllowed.argtypes = [
+            ctypes.POINTER(ctypes.c_ubyte)
+        ]
+        self._security.SecKeychainGetUserInteractionAllowed.restype = ctypes.c_int32
+        self._security.SecKeychainSetUserInteractionAllowed.argtypes = [ctypes.c_ubyte]
+        self._security.SecKeychainSetUserInteractionAllowed.restype = ctypes.c_int32
         self._core.CFRelease.argtypes = [pointer]
         self._core.CFRelease.restype = None
+
+    @contextmanager
+    def _interaction(self, *, interactive: bool, retryable: bool = False) -> Iterator[None]:
+        if interactive:
+            _INTERACTION_LOCK.acquire()
+        elif not _INTERACTION_LOCK.acquire(timeout=_INTERACTION_WAIT):
+            if retryable:
+                raise ProfileBusyError()
+            raise CredentialAuthorizationRequiredError()
+        try:
+            if interactive:
+                yield
+                return
+            previous = ctypes.c_ubyte()
+            _check(self._security.SecKeychainGetUserInteractionAllowed(ctypes.byref(previous)))
+            if previous.value:
+                _check(self._security.SecKeychainSetUserInteractionAllowed(0))
+            try:
+                yield
+            finally:
+                if previous.value:
+                    _check(self._security.SecKeychainSetUserInteractionAllowed(previous.value))
+        finally:
+            _INTERACTION_LOCK.release()
 
     @contextmanager
     def _keychain(self) -> Iterator[ctypes.c_void_p | None]:
@@ -94,7 +127,10 @@ class MacOSCredentialBackend:
         service_bytes, username_bytes = self._names(service, username)
         length = ctypes.c_uint32()
         data = ctypes.c_void_p()
-        with self._keychain() as keychain:
+        with (
+            self._interaction(interactive=self._interactive, retryable=True),
+            self._keychain() as keychain,
+        ):
             status = self._security.SecKeychainFindGenericPassword(
                 keychain,
                 len(service_bytes),
@@ -105,13 +141,13 @@ class MacOSCredentialBackend:
                 ctypes.byref(data),
                 None,
             )
-        if status == _NOT_FOUND:
-            return None
-        _check(status)
-        try:
-            return ctypes.string_at(data, length.value).decode("utf-8")
-        finally:
-            self._security.SecKeychainItemFreeContent(None, data)
+            if status == _NOT_FOUND:
+                return None
+            _check(status)
+            try:
+                return ctypes.string_at(data, length.value).decode("utf-8")
+            finally:
+                self._security.SecKeychainItemFreeContent(None, data)
 
     def _find_item(
         self, keychain: ctypes.c_void_p | None, service: bytes, username: bytes
@@ -129,7 +165,7 @@ class MacOSCredentialBackend:
         service_bytes, username_bytes = self._names(service, username)
         encoded = password.encode("utf-8")
         data = ctypes.create_string_buffer(encoded, len(encoded) + 1)
-        with self._keychain() as keychain:
+        with self._interaction(interactive=False), self._keychain() as keychain:
             item = self._find_item(keychain, service_bytes, username_bytes)
             if item is None:
                 status = self._security.SecKeychainAddGenericPassword(
@@ -155,7 +191,7 @@ class MacOSCredentialBackend:
 
     def delete_password(self, service: str, username: str) -> None:
         service_bytes, username_bytes = self._names(service, username)
-        with self._keychain() as keychain:
+        with self._interaction(interactive=False), self._keychain() as keychain:
             item = self._find_item(keychain, service_bytes, username_bytes)
             if item is None:
                 return

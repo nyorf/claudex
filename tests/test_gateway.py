@@ -1,6 +1,6 @@
 import hmac
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -14,7 +14,14 @@ from structlog.testing import capture_logs
 from claudex.api.gateway import create_gateway
 from claudex.config.launch import plan_launch
 from claudex.config.models import load_model_map
-from claudex.domain.accounts import AccountError
+from claudex.domain.accounts import (
+    AccountError,
+    CredentialAuthorizationRequiredError,
+    CredentialMutationUncertainError,
+    ProfileBindingChangedError,
+    ProfileBusyError,
+    ProfileRevisionConflictError,
+)
 from claudex.domain.models import ModelRoute
 from claudex.infrastructure.catalog import CatalogModel
 from claudex.observability.openai_trace import TraceValue
@@ -1149,3 +1156,59 @@ async def test_temporary_account_failure_is_reported_before_stream_starts() -> N
         response = await client.post("/v1/messages", json=_request(stream=True), headers=_AUTH)
     assert response.status_code == 503
     assert response.json()["error"]["message"] == "The credential store is unavailable."
+    assert response.headers["x-should-retry"] == "false"
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "retry"),
+    [
+        (ProfileBusyError, 503, True),
+        (ProfileRevisionConflictError, 503, True),
+        (ProfileBindingChangedError, 401, False),
+        (CredentialAuthorizationRequiredError, 503, False),
+        (CredentialMutationUncertainError, 503, False),
+    ],
+)
+async def test_only_predispatch_contention_suggests_retry(
+    failure: Callable[[], AccountError], status: int, retry: bool
+) -> None:
+    class Unavailable(Tokens):
+        async def access_token(self, *, refresh_if: str | None = None) -> str:
+            raise failure()
+
+    def unexpected(_: httpx2.Request) -> httpx2.Response:
+        pytest.fail("The gateway dispatched a request without authorization.")
+
+    async with (
+        httpx2.AsyncClient(transport=httpx2.MockTransport(unexpected)) as upstream,
+        _client(upstream, Unavailable()) as client,
+    ):
+        response = await client.post("/v1/messages", json=_request(stream=True), headers=_AUTH)
+    assert response.status_code == status
+    assert response.headers["x-should-retry"] == str(retry).lower()
+    assert response.headers.get("retry-after") == ("1" if retry else None)
+
+
+async def test_contention_after_upstream_rejection_does_not_retry() -> None:
+    class BusyOnRefresh(Tokens):
+        async def access_token(self, *, refresh_if: str | None = None) -> str:
+            if refresh_if is not None:
+                raise ProfileBusyError()
+            return "synthetic"
+
+    attempts = 0
+
+    def reject(_: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx2.Response(401)
+
+    async with (
+        httpx2.AsyncClient(transport=httpx2.MockTransport(reject)) as upstream,
+        _client(upstream, BusyOnRefresh()) as client,
+    ):
+        response = await client.post("/v1/messages", json=_request(stream=True), headers=_AUTH)
+    assert attempts == 1
+    assert response.status_code == 503
+    assert response.headers["x-should-retry"] == "false"
+    assert "retry-after" not in response.headers

@@ -5,7 +5,12 @@ from contextlib import asynccontextmanager
 import anyio
 import httpx2
 
-from claudex.domain.accounts import AccountError, TokenProvider
+from claudex.domain.accounts import (
+    AccountError,
+    ProfileBusyError,
+    ProfileRevisionConflictError,
+    TokenProvider,
+)
 from claudex.domain.gateway import (
     GatewayError,
     InvalidMessagesRequestError,
@@ -45,9 +50,12 @@ class ResponsesClient:
             trace.refresh("started")
         try:
             token = await self._token_provider.access_token(refresh_if=token)
-        except AccountError:
+        except AccountError as exc:
             if trace:
                 trace.refresh("failed")
+            if isinstance(exc, ProfileBusyError | ProfileRevisionConflictError):
+                # the first request already reached OpenAI
+                raise AccountError(str(exc), status_code=503) from None
             raise
         if trace:
             trace.refresh("completed")
