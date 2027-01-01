@@ -1,6 +1,6 @@
 UV ?= uv
 
-.PHONY: install run fmt lint test prose check context-smoke cli-smoke serve-smoke workflow-smoke wheel bundle
+.PHONY: install run fmt lint test prose check context-smoke cli-smoke serve-smoke workflow-smoke happier-discovery-smoke wheel bundle
 
 install:
 	$(UV) sync --locked
@@ -39,6 +39,9 @@ serve-smoke:
 
 workflow-smoke:
 	$(UV) run --locked python scripts/workflow_smoke.py
+
+happier-discovery-smoke:
+	$(UV) run --locked python scripts/happier_discovery_smoke.py
 
 wheel:
 	$(UV) lock --check

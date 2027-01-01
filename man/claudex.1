@@ -1,4 +1,4 @@
-.Dd December 31, 2026
+.Dd January 1, 2027
 .Dt CLAUDEX 1
 .Os
 .Sh NAME
@@ -86,7 +86,13 @@ Configure plain Claude Code or Claude Desktop for the proxy.
 .It Cm configure Cm happier Op Fl -port Ar port
 Prepare a private Claude configuration for the selected port.
 Copy the printed environment variables into the Happier profile to enable model discovery.
-Keep the local credential in the settings file.
+Use native authentication and leave the profile's token fields empty.
+Enable the User settings source and model discovery, then select Refresh models.
+The settings and private discovery helper share a local credential for this port.
+.It Cm configure Cm happier Op Fl -port Ar port Fl -remove-discovery-helper
+Before downgrading, stop the proxy and remove the managed helper references
+from this port's Happier settings.
+This works offline and preserves the inference credential and transcripts.
 .It Cm unconfigure
 Restore Claude Code settings from before configuration.
 .It Cm update

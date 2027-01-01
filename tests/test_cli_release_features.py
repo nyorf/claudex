@@ -28,6 +28,7 @@ from claudex.infrastructure.gateway_settings import (
         (["models", "--example"], False),
         (["models", "--rebase-defaults", "v1.1.0"], False),
         (["configure", "desktop", "--export"], False),
+        (["configure", "happier", "--remove-discovery-helper"], False),
     ],
 )
 def test_update_notice_eligibility(

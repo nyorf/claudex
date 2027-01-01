@@ -48,6 +48,7 @@ from claudex.infrastructure.happier import (
     home_project_gateway_conflict,
     launch_happier,
     recover_happier,
+    remove_discovery_helper,
     require_happier_platform,
     resume_happier,
 )
@@ -171,6 +172,11 @@ def _parser() -> argparse.ArgumentParser:
     _saved_port_option(configure)
     configure.add_argument(
         "--export", action="store_true", help="Export a Claude Desktop profile for manual import"
+    )
+    configure.add_argument(
+        "--remove-discovery-helper",
+        action="store_true",
+        help="Remove managed Happier model discovery settings before a downgrade",
     )
     commands.add_parser("unconfigure", help="Restore Claude Code settings from before Claudex")
     commands.add_parser("license", help="Show the Claudex license")
@@ -580,6 +586,16 @@ async def _dispatch(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _configure(args: argparse.Namespace, settings: Settings) -> int:
+    if args.command == "configure" and args.remove_discovery_helper:
+        if args.target != "happier" or args.export:
+            raise GatewaySettingsError(
+                "Use --remove-discovery-helper with claudex configure happier without --export."
+            )
+        require_happier_platform()
+        count = remove_discovery_helper(settings.state_dir, args.port)
+        noun = "configuration" if count == 1 else "configurations"
+        print(f"Removed the model discovery helper reference from {count} Happier {noun}.")
+        return 0
     if args.command == "configure" and args.target == "desktop":
         return _configure_desktop(settings.state_dir, args.port, export=args.export)
     if args.command == "configure" and args.target == "happier":
@@ -599,6 +615,7 @@ def _configure(args: argparse.Namespace, settings: Settings) -> int:
         print(f"HAPPIER_CLAUDE_PATH  {executable}")
         print(f"ANTHROPIC_BASE_URL  {snapshot.settings['env']['ANTHROPIC_BASE_URL']}")
         print("Set these values in a Happier profile using native auth.")
+        print("Enable model discovery and the User settings source, then select Refresh models.")
         print(f"Happier setup guide  {_REPOSITORY}/wiki/Happier")
         if home_project_gateway_conflict(snapshot):
             print(
@@ -958,7 +975,7 @@ def _interactive_update(args: argparse.Namespace) -> bool:
     if args.command == "models":
         return not (args.example or args.available or args.rebase_defaults is not None)
     if args.command == "configure":
-        return not args.export
+        return not (args.export or args.remove_discovery_helper)
     if args.command == "cli":
         return args.claude_args not in _NATIVE_INFORMATION and not any(
             flag in {"-p", "--print", "--output-format"} or flag.startswith("--output-format=")

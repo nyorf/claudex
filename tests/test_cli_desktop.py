@@ -94,6 +94,32 @@ def test_old_configure_grammar_and_settings_are_preserved(
     assert token not in captured.out and token not in captured.err
 
 
+def test_happier_discovery_rollback_is_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state, _ = _isolated_paths(tmp_path, monkeypatch)
+    removed: list[tuple[Path, int]] = []
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("Offline rollback tried to access a client or service.")
+
+    def remove(directory: Path, port: int) -> int:
+        removed.append((directory, port))
+        return 2
+
+    for name in ("ensure_gateway", "claude_path", "notify_update", "_client"):
+        monkeypatch.setattr(cli, name, unexpected)
+    monkeypatch.setattr(cli, "require_happier_platform", lambda: None)
+    monkeypatch.setattr(cli, "remove_discovery_helper", remove)
+    flag = "--remove-discovery-helper"
+    assert _invoke(monkeypatch, "configure", "happier", "--port", str(_PORT), flag) == 0
+    assert "2 Happier configurations" in capsys.readouterr().out
+    for invalid in ((), ("desktop",), ("happier", "--export")):
+        assert _invoke(monkeypatch, "configure", *invalid, flag) == 1
+        assert flag in capsys.readouterr().err
+    assert removed == [(state, _PORT)]
+
+
 @pytest.mark.parametrize(("export", "changed"), [(True, False), (False, True), (False, False)])
 @pytest.mark.parametrize("with_efforts", [True, False])
 def test_desktop_configuration_passes_an_absolute_helper_and_preserves_cli_settings(
