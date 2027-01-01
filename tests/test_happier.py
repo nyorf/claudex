@@ -1,5 +1,7 @@
 import json
+import os
 import shlex
+import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -16,7 +18,12 @@ from claudex.infrastructure.gateway_settings import (
     GatewaySettingsStore,
     GatewaySnapshot,
 )
-from claudex.infrastructure.happier import configure_happier, recover_happier, refresh_happier
+from claudex.infrastructure.happier import (
+    configure_happier,
+    recover_happier,
+    refresh_happier,
+    remove_discovery_helper,
+)
 
 
 def _snapshot(state: Path, *, binding: str = "binding-a", port: int = 8765) -> GatewaySnapshot:
@@ -66,7 +73,7 @@ def test_configure_canonical_port_and_refresh_legacy_sessions(tmp_path: Path) ->
     assert config == state / "happier" / "8765"
     settings = json.loads((config / "settings.json").read_text())
     assert settings["env"]["ANTHROPIC_AUTH_TOKEN"] == "h" * 48
-    assert "apiKeyHelper" not in settings
+    assert settings["apiKeyHelper"].startswith("/bin/sh ")
     assert (config / "settings.json").stat().st_mode & 0o777 == 0o600
 
     legacy = _legacy(state, 8765, "8765-" + "a" * 64, snapshot)
@@ -81,7 +88,7 @@ def test_configure_canonical_port_and_refresh_legacy_sessions(tmp_path: Path) ->
     for directory in (legacy, bound):
         updated = json.loads((directory / "settings.json").read_text())
         assert updated["env"]["ANTHROPIC_AUTH_TOKEN"] == "h" * 48
-        assert "apiKeyHelper" not in updated
+        assert updated["apiKeyHelper"].startswith("/bin/sh ")
         assert updated["theme"] == "dark"
         assert json.loads((directory / "settings.before-recovery.json").read_text())["apiKeyHelper"]
         assert (directory / "settings.before-recovery.json").stat().st_mode & 0o777 == 0o600
@@ -133,7 +140,7 @@ def test_refresh_skips_conflicting_configs_and_recovery_reports_them(tmp_path: P
     before = (custom / "settings.json").read_text()
     with pytest.raises(GatewaySettingsError, match="Could not refresh 2"):
         refresh_happier(state, 8765, snapshot)
-    assert "apiKeyHelper" not in json.loads((good / "settings.json").read_text())
+    assert json.loads((good / "settings.json").read_text())["apiKeyHelper"].startswith("/bin/sh ")
     assert (custom / "settings.json").read_text() == before
     assert json.loads((other / "settings.json").read_text()) == old
     with pytest.raises(GatewaySettingsError, match="not managed"):
@@ -169,7 +176,7 @@ def test_configure_preserves_legacy_foreign_credentials(tmp_path: Path, name: st
     assert len(warnings) == 1 and "Could not refresh 1" in warnings[0]
     assert "foreign-credential" not in warnings[0]
     assert json.loads(settings_file.read_text()) == settings
-    assert "apiKeyHelper" not in json.loads((good / "settings.json").read_text())
+    assert json.loads((good / "settings.json").read_text())["apiKeyHelper"].startswith("/bin/sh ")
     with pytest.raises(GatewaySettingsError, match="different credential"):
         recover_happier(state, 8765, snapshot, conflict)
 
@@ -256,7 +263,7 @@ def test_resume_cli_recovers_original_session(
     assert cli.main() == 0
     assert calls == [(legacy, "/test/happier", Path("/test/claude"), 8765, "session")]
     assert (project / "session.jsonl").read_text() == "history"
-    assert "apiKeyHelper" not in json.loads((legacy / "settings.json").read_text())
+    assert json.loads((legacy / "settings.json").read_text())["apiKeyHelper"].startswith("/bin/sh ")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
@@ -310,7 +317,7 @@ def test_happier_uses_private_settings_without_exposing_token(
     assert settings["modelSettings"]["claudex-opus"]["effortLevel"] == "high"
     assert snapshot.settings == original_settings
     assert settings["env"]["ANTHROPIC_AUTH_TOKEN"] == "h" * 48
-    assert "apiKeyHelper" not in settings
+    assert settings["apiKeyHelper"].startswith("/bin/sh ")
     assert "h" * 48 not in capsys.readouterr().out
 
 
@@ -399,3 +406,203 @@ def test_happier_rejects_unsupported_platform_before_gateway_work(
     assert cli.main() == 1
     assert "available on macOS and Linux" in capsys.readouterr().err
     assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+def test_discovery_helper_guard_and_rollback(tmp_path: Path) -> None:
+    state = tmp_path / "space ' $HOME ; (directory)"
+    snapshot = _snapshot(state)
+    config = configure_happier(state, 8765, snapshot)
+    settings_path = config / "settings.json"
+    settings = json.loads(settings_path.read_text())
+    command = shlex.split(settings["apiKeyHelper"])
+    helper = Path(command[1])
+    assert command[0] == "/bin/sh"
+    assert helper.stat().st_mode & 0o777 == 0o600
+    base = "http://127.0.0.1:8765"
+    for url in (
+        None,
+        "",
+        "http://127.0.0.1:8766",
+        "https://127.0.0.1:8765",
+        "http://user@127.0.0.1:8765",
+        "http://example.org:8765",
+        base + "/",
+        base + "?query",
+        base + "#fragment",
+    ):
+        result = subprocess.run(  # noqa: S603
+            command, env={} if url is None else {"ANTHROPIC_BASE_URL": url}, capture_output=True
+        )
+        assert result.returncode != 0
+        assert result.stdout == b""
+    result = subprocess.run(  # noqa: S603
+        ["/bin/sh", "-c", settings["apiKeyHelper"]],
+        env={"ANTHROPIC_BASE_URL": base},
+        capture_output=True,
+    )
+    assert result.returncode == 0
+    assert result.stdout.decode().strip() == snapshot.happier_token
+    assert snapshot.happier_token not in settings["apiKeyHelper"]
+    before = settings_path.stat().st_mtime_ns
+    helper_before = helper.stat().st_mtime_ns
+    refresh_happier(state, 8765, snapshot)
+    assert settings_path.stat().st_mtime_ns == before
+    assert helper.stat().st_mtime_ns == helper_before
+    helper.unlink()
+    refresh_happier(state, 8765, snapshot)
+    assert helper.exists()
+    assert settings_path.stat().st_mtime_ns == before
+    assert remove_discovery_helper(state, 8765) == 1
+    restored = json.loads(settings_path.read_text())
+    assert "apiKeyHelper" not in restored
+    assert restored["env"]["ANTHROPIC_AUTH_TOKEN"] == snapshot.happier_token
+    assert helper.exists()
+    assert remove_discovery_helper(state, 8765) == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+def test_upgrade_token_only_settings_and_rollback_with_missing_helper(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    config = configure_happier(tmp_path, 8765, snapshot)
+    path = config / "settings.json"
+    original = json.loads(path.read_text())
+    helper = Path(shlex.split(original.pop("apiKeyHelper"))[1])
+    helper.unlink()
+    original["theme"] = "dark"
+    path.write_text(json.dumps(original))
+    refresh_happier(tmp_path, 8765, snapshot)
+    updated = json.loads(path.read_text())
+    assert updated.pop("apiKeyHelper") == shlex.join(("/bin/sh", str(helper)))
+    assert updated == original
+    backup = config / "settings.before-discovery.json"
+    assert json.loads(backup.read_text()) == original
+    assert backup.stat().st_mode & 0o777 == 0o600
+    helper.unlink()
+    assert remove_discovery_helper(tmp_path, 8765) == 1
+    assert json.loads(path.read_text()) == original
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+def test_modified_discovery_helper_leaves_settings_unchanged(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    config = configure_happier(tmp_path, 8765, snapshot)
+    path = config / "settings.json"
+    settings = json.loads(path.read_text())
+    helper = Path(shlex.split(settings["apiKeyHelper"])[1])
+    helper.write_text("changed")
+    with pytest.raises(GatewaySettingsError):
+        configure_happier(tmp_path, 8765, snapshot)
+    assert json.loads(path.read_text()) == settings
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+def test_refresh_no_existing_config_does_not_create_helper(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    (tmp_path / "happier").mkdir(mode=0o700)
+    refresh_happier(tmp_path, 8765, snapshot)
+    parent = tmp_path / "happier"
+    assert not (parent / "discovery").exists()
+    assert not (parent / "8765").exists()
+    (parent / "8765").mkdir(mode=0o700)
+    with pytest.raises(GatewaySettingsError, match="Could not refresh"):
+        refresh_happier(tmp_path, 8765, snapshot)
+    assert not (parent / "discovery").exists()
+    assert not (parent / "8765" / "settings.json").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+def test_legacy_only_refresh_preserves_transcript_and_backup(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    config = _legacy(tmp_path, 8765, "8765-" + "a" * 64, snapshot)
+    old = json.loads((config / "settings.json").read_text())
+    transcript = config / "projects" / "project" / "session.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("history")
+    refresh_happier(tmp_path, 8765, snapshot)
+    new = json.loads((config / "settings.json").read_text())
+    assert new["apiKeyHelper"].startswith("/bin/sh ")
+    assert json.loads((config / "settings.before-discovery.json").read_text()) == old
+    assert json.loads((config / "settings.before-recovery.json").read_text()) == old
+    assert not (tmp_path / "happier" / "8765").exists()
+    assert transcript.read_text() == "history"
+    assert remove_discovery_helper(tmp_path, 8765) == 1
+    assert transcript.read_text() == "history"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+@pytest.mark.parametrize("unsafe", ["symlink", "hardlink", "permissions"])
+def test_discovery_refuses_unsafe_helper(tmp_path: Path, unsafe: str) -> None:
+    snapshot = _snapshot(tmp_path)
+    config = configure_happier(tmp_path, 8765, snapshot)
+    path = config / "settings.json"
+    before = path.read_bytes()
+    helper = Path(shlex.split(json.loads(before)["apiKeyHelper"])[1])
+    if unsafe == "symlink":
+        target = tmp_path / "outside"
+        helper.replace(target)
+        helper.symlink_to(target)
+    elif unsafe == "hardlink":
+        os.link(helper, tmp_path / "outside")
+    else:
+        helper.chmod(0o644)
+    with pytest.raises(GatewaySettingsError):
+        configure_happier(tmp_path, 8765, snapshot)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+def test_removing_helper_preserves_unknown_and_other_port(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    config = configure_happier(tmp_path, 8765, snapshot)
+    other = _legacy(tmp_path, 8766, "8766-" + "a" * 64, _snapshot(tmp_path, port=8766))
+    before = (other / "settings.json").read_bytes()
+    settings = json.loads((config / "settings.json").read_text())
+    settings["apiKeyHelper"] = "/custom/helper"
+    (config / "settings.json").write_text(json.dumps(settings))
+    with pytest.raises(GatewaySettingsError):
+        remove_discovery_helper(tmp_path, 8765)
+    assert json.loads((config / "settings.json").read_text()) == settings
+    assert (other / "settings.json").read_bytes() == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+def test_managed_helper_requires_matching_token(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    config = configure_happier(tmp_path, 8765, snapshot)
+    path = config / "settings.json"
+    settings = json.loads(path.read_text())
+    settings["env"].pop("ANTHROPIC_AUTH_TOKEN")
+    path.write_text(json.dumps(settings))
+    before = path.read_bytes()
+    with pytest.raises(GatewaySettingsError, match="managed credential"):
+        configure_happier(tmp_path, 8765, snapshot)
+    with pytest.raises(GatewaySettingsError):
+        remove_discovery_helper(tmp_path, 8765)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Happier integration requires POSIX")
+def test_retry_after_settings_write_failure_preserves_existing_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claudex.infrastructure import happier
+
+    snapshot = _snapshot(tmp_path)
+    config = _legacy(tmp_path, 8765, "8765-" + "a" * 64, snapshot)
+    path = config / "settings.json"
+    before = path.read_bytes()
+    write = happier._write
+
+    def fail_settings(destination: Path, data: dict) -> None:
+        if destination == path:
+            raise OSError("synthetic write failure")
+        write(destination, data)
+
+    monkeypatch.setattr(happier, "_write", fail_settings)
+    with pytest.raises(GatewaySettingsError):
+        refresh_happier(tmp_path, 8765, snapshot)
+    assert path.read_bytes() == before
+    monkeypatch.setattr(happier, "_write", write)
+    refresh_happier(tmp_path, 8765, snapshot)
+    assert json.loads(path.read_text())["apiKeyHelper"].startswith("/bin/sh ")

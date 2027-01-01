@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -471,6 +472,87 @@ async def _resume_switch_sessions(
         raise SmokeError("Claude Code did not resume the original session after switching.")
 
 
+async def _discovery_credential(command: str, env: dict[str, str], cwd: Path, url: str) -> bytes:
+    arguments = shlex.split(command)
+    if len(arguments) != 2 or arguments[0] != "/bin/sh" or not Path(arguments[1]).is_absolute():
+        raise SmokeError("The Happier discovery helper command is not a private script.")
+    process = await asyncio.create_subprocess_exec(
+        *arguments,
+        env={**env, "ANTHROPIC_BASE_URL": url},
+        cwd=cwd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(10):
+            output, errors = await process.communicate()
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+    if process.returncode != 0 or errors or not output.strip():
+        raise SmokeError("The Happier discovery helper did not return its credential.")
+    return output.strip()
+
+
+async def _check_happier_discovery(
+    command: str,
+    env: dict[str, str],
+    cwd: Path,
+    url: str,
+    credential: str,
+    window: int,
+) -> None:
+    discovered = await _discovery_credential(command, env, cwd, url)
+    if discovered != credential.encode() or credential in command:
+        raise SmokeError("The Happier discovery helper did not use the per-port credential.")
+    async with httpx2.AsyncClient(base_url=url, trust_env=False, timeout=5) as client:
+        headers = {"Authorization": f"Bearer {credential}", "x-api-key": credential}
+        result = await client.get("/v1/models?limit=1000", headers=headers)
+        key_only = await client.get("/v1/models", headers={"x-api-key": credential})
+        rejected = await client.get("/v1/models", headers={"Authorization": "Bearer invalid"})
+        if result.status_code != 200 or key_only.status_code != 200 or rejected.status_code != 401:
+            raise SmokeError("The gateway did not enforce model discovery authentication.")
+        entries = result.json()["data"]
+        if (
+            [entry["id"] for entry in entries] != [_ALIAS, _SMALL_ALIAS]
+            or [entry["max_input_tokens"] for entry in entries] != [window, _SMALL_WINDOW]
+            or any(not entry["capabilities"]["effort"]["high"]["supported"] for entry in entries)
+        ):
+            raise SmokeError("The discovered model routes, windows, or efforts did not match.")
+        challenge = await client.get("/control/challenge")
+        nonce = challenge.json()["challenge"]
+        proof = hmac.digest(discovered, b"claudex-stop-v1:" + nonce.encode("ascii"), "sha256").hex()
+        stopped = await client.post(
+            "/control/stop",
+            headers={"x-claudex-challenge": nonce, "x-claudex-proof": proof},
+        )
+        if stopped.status_code != 401:
+            raise SmokeError("The Happier inference credential could stop the gateway.")
+
+
+async def _check_unavailable_helper(
+    helper: Path,
+    binary: str,
+    env: dict[str, str],
+    cwd: Path,
+) -> None:
+    original = await asyncio.to_thread(helper.read_bytes)
+    try:
+        await asyncio.to_thread(helper.write_text, "#!/bin/sh\nexit 1\n", encoding="utf-8")
+        await _check_completion(
+            binary, ["--model", _ALIAS, "--effort", "high"], env, cwd, f"{_MARKER}_a"
+        )
+        await asyncio.to_thread(helper.unlink)
+        await _check_completion(
+            binary, ["--model", _ALIAS, "--effort", "high"], env, cwd, f"{_MARKER}_a"
+        )
+    finally:
+        await asyncio.to_thread(helper.write_bytes, original)
+        await asyncio.to_thread(helper.chmod, 0o600)
+
+
 async def _check_happier_account_switches(
     binary: str, env: dict[str, str], cwd: Path, port: int
 ) -> None:
@@ -480,11 +562,18 @@ async def _check_happier_account_switches(
     )
     processes: list[asyncio.subprocess.Process] = []
     try:
-        await _readiness(server)
+        url, _, _, _ = await _readiness(server)
         snapshot = GatewaySettingsStore(state).snapshot(port)
         config = configure_happier(state, port, snapshot)
         settings = json.loads((config / "settings.json").read_text())
         credential = settings["env"]["ANTHROPIC_AUTH_TOKEN"]
+        helper_command = settings["apiKeyHelper"]
+        helper = Path(shlex.split(helper_command)[1])
+        helper_contents = await asyncio.to_thread(helper.read_bytes)
+        await _check_happier_discovery(helper_command, env, cwd, url, credential, _WINDOW)
+        await _check_unavailable_helper(
+            helper, binary, {**env, "CLAUDE_CONFIG_DIR": str(config)}, cwd
+        )
         for _ in range(2):
             processes.append(
                 await asyncio.create_subprocess_exec(
@@ -514,17 +603,33 @@ async def _check_happier_account_switches(
             raise SmokeError("Claude Code sessions did not have distinct session IDs.")
         for index in range(10):
             account = "b" if index % 2 == 0 else "a"
+            increment = 1000 if account == "b" else 0
             await _stop_gateway(server)
             server = await _start_gateway(
-                {**env, "SYNTHETIC_ACCOUNT": account},
+                {
+                    **env,
+                    "SYNTHETIC_ACCOUNT": account,
+                    "SYNTHETIC_CONTEXT_INCREMENT": str(increment),
+                },
                 cwd,
                 port,
                 binding=f"happier-synthetic-{account}",
             )
-            await _readiness(server)
+            current_url, _, _, _ = await _readiness(server)
             current = GatewaySettingsStore(state).snapshot(port)
             if current.happier_token != credential:
                 raise SmokeError("The Happier credential changed after switching accounts.")
+            current_settings = json.loads((config / "settings.json").read_text())
+            if (
+                current_url != url
+                or current_settings["apiKeyHelper"] != helper_command
+                or current_settings["env"]["ANTHROPIC_AUTH_TOKEN"] != credential
+                or await asyncio.to_thread(helper.read_bytes) != helper_contents
+            ):
+                raise SmokeError("The Happier discovery settings changed after switching accounts.")
+            await _check_happier_discovery(
+                helper_command, env, cwd, current_url, credential, _WINDOW + increment
+            )
             current_ids = await asyncio.gather(
                 *(_stream_turn(p, f"{_MARKER}_{account}") for p in processes)
             )
@@ -571,7 +676,7 @@ def main() -> int:
         raise SystemExit("The standalone smoke test could not complete.") from None
     print(
         "Standalone gateway checks passed, including plain Claude Code "
-        "before and after restart, settings restoration, and ten Happier account switches."
+        "before and after restart, settings restoration, and Happier discovery across ten switches."
     )
     return 0
 

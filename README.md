@@ -126,6 +126,12 @@ configuration. To start sessions from the app, save the three values from
 [Happier setup guide](https://github.com/nyorf/claudex/wiki/Happier) to pair your computer
 and check the model picker.
 
+If the picker shows only built-in Claude models, run `claudex configure happier --port 8765`
+with your proxy port. In Happier, enable **Discover available models** and the **User**
+settings source, then click **Refresh models** in the existing session. Repeat the refresh
+after switching accounts if the list changes. Keep the API key and token fields empty.
+Claudex stores the credential and a private model discovery helper on the paired computer.
+
 ### Switch accounts or restart the proxy
 
 Happier sessions using the same Claudex state directory and port share a local credential.
@@ -143,9 +149,9 @@ Once the proxy is ready, continue in the same session. Check which tool actions 
 ran before retrying an interrupted turn. Choose an available model if the new account
 lacks the previous one.
 
-When upgrading from an older version, restart the proxy once with the new executable.
-Claudex updates its older Happier settings in place and keeps transcripts in their original
-directories. If a running client still reports an `apiKeyHelper` error, stop that session
+Claudex updates managed Happier settings in place and keeps transcripts in their original
+directories. For upgrades from 1.3.4 or earlier, follow the [profile upgrade
+steps](#manage-profiles). If a running client still reports an `apiKeyHelper` error, stop that session
 and follow the [resume instructions](https://github.com/nyorf/claudex/wiki/Happier#resume-a-session-after-a-gateway-change).
 
 ## Manage the proxy
