@@ -1,17 +1,18 @@
 class Claudex < Formula
   desc "Use ChatGPT models with Claude Code"
   homepage "https://github.com/nyorf/claudex"
-  url "https://github.com/nyorf/claudex.git", tag: "v1.3.5", revision: "309ff72de21a8b1bfa886c7354e82feb66e6a6df"
+  url "https://github.com/nyorf/claudex.git", tag: "v1.3.6", revision: "562b17f7bf0686059fbebddf186074c833118c47"
   head "https://github.com/nyorf/claudex.git"
   license "Apache-2.0"
 
   bottle do
-    root_url "https://github.com/nyorf/claudex/releases/download/v1.3.5"
-    sha256 cellar: :any_skip_relocation, arm64_linux: "95a3eeb9043dbb7e5cacdbdcdb93d266e3c93d004624b41baaa5a198ed39bde0"
-    sha256 cellar: "/opt/homebrew/Cellar", arm64_tahoe: "a2b6ae98521dc0adacfc0fdd6b8a149c357cdccc34d830b58748810cc9cc0c44"
-    sha256 cellar: :any_skip_relocation, sequoia: "93d423bfe148d7ecee2677a8ad560313a1f662ec94ae74d3f22572427da78696"
-    sha256 cellar: :any_skip_relocation, x86_64_linux: "0433881d2c742cb8a64719f7767ef40068d4ad713bc5e3f64038e610ae42ac7d"
+    root_url "https://github.com/nyorf/claudex/releases/download/v1.3.6"
+    sha256 cellar: :any_skip_relocation, arm64_linux: "a18f01d32e346278944024eaf32ab5683f749ab043336e45d01e1011c1e35421"
+    sha256 cellar: "/opt/homebrew/Cellar", arm64_tahoe: "43ae703d74ea4e2d36d6f7094e59cd5f4158ade100f7a908c464d11fd42840c5"
+    sha256 cellar: :any_skip_relocation, sequoia: "a89d92f70aaec479eb08f8d016510e1dbdd7da7c5a695e1a34a3f53d4ce3b794"
+    sha256 cellar: :any_skip_relocation, x86_64_linux: "87b9287372ae7ecae88bf1daafec3d2fc1ed38fdaf70491c20d3115060160b4c"
   end
+
 
 
 
